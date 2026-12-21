@@ -33,14 +33,16 @@ def get_video_creation_time(file_path):
         streams = ffmpeg.probe(file_path)["streams"]
     except Exception:
         return None
-    return next(
-        (
-            _parse_creation_time(v["tags"]["creation_time"])
-            for v in streams
-            if "tags" in v and "creation_time" in v["tags"]
-        ),
-        None,
-    )
+    for stream in streams:
+        dt_str = (stream.get("tags") or {}).get("creation_time")
+        if not dt_str:
+            continue
+        try:
+            return _parse_creation_time(dt_str)
+        except ValueError:
+            # Some cameras write 0000-00-00: try the next stream.
+            logging.warning(f"    Ignoring unparsable creation_time {dt_str!r} for {file_path}")
+    return None
 
 
 def get_image_exif_datetime(file_path, verbose):
@@ -88,7 +90,8 @@ def get_file_fallback_time(file_path):
 
 def sanitize_filename(new_name):
     new_name = new_name.replace("\x00", "")
-    new_name = new_name.replace("/", "_")
+    # Both separators: an EXIF model like "\..\..\x" would escape the renamed folder.
+    new_name = new_name.replace("/", "_").replace("\\", "_")
     new_name = new_name.replace("Canon_Canon_", "Canon_")
     new_name = new_name.replace("OnePlus_ONEPLUS_", "OnePlus_")
     new_name = new_name.replace("OLYMPUS_CORPORATION_", "OLYMPUS_")
@@ -102,7 +105,8 @@ def scan_dir(directory, verbose):
     file_list = [
         f
         for f in os.listdir(directory)
-        if os.path.splitext(f)[1].lower() in ALL_EXTENSIONS
+        if os.path.isfile(os.path.join(directory, f))
+        and os.path.splitext(f)[1].lower() in ALL_EXTENSIONS
     ]
     if not file_list:
         return
@@ -113,6 +117,7 @@ def scan_dir(directory, verbose):
     max_workers = min(os.cpu_count() or 1, 8)
     count = 0
     skipped = 0
+    next_suffix = {}
 
     def _extract_metadata(file):
         """Extract new name from metadata; runs in thread pool."""
@@ -165,11 +170,15 @@ def scan_dir(directory, verbose):
         if file == new_file:
             skipped += 1
             continue
-        dup_count = 0
-        dst = os.path.join(output_path, new_file)
-        while os.path.exists(dst):
+        key = (new_name, extension)
+        dup_count = next_suffix.get(key, 0)
+        while True:
+            suffix = "" if dup_count == 0 else f"-{dup_count}"
+            dst = os.path.join(output_path, f"{new_name}{suffix}{extension}")
+            if not os.path.exists(dst):
+                break
             dup_count += 1
-            dst = os.path.join(output_path, f"{new_name}-{dup_count}{extension}")
+        next_suffix[key] = dup_count + 1
         source_path = os.path.join(directory, file)
         try:
             shutil.move(source_path, dst)
@@ -179,7 +188,7 @@ def scan_dir(directory, verbose):
             continue
         # Log each move as it happens: the log is the only record of the
         # original names if the run is interrupted.
-        logging.info(f"    {file} => {os.path.basename(dst)}")
+        logging.info(f"    {source_path} => {os.path.basename(dst)}")
         count += 1
 
     if not count:
@@ -228,15 +237,23 @@ def main():
 
     register_heif_opener()
 
+    errors = 0
     for root, dirs, files in os.walk(path, topdown=True):
         if 'renamed' in dirs:
             dirs.remove('renamed')
         logging.info(f"Scanning {root}...")
-        scan_dir(root, verbose)
-        logging.info(f"Finished scanning {root}.")
+        try:
+            scan_dir(root, verbose)
+        except OSError as e:
+            errors += 1
+            logging.error(f"Error scanning {root}: {e}")
+        else:
+            logging.info(f"Finished scanning {root}.")
         logging.info("")
 
     logging.info("Scan complete.")
+    if errors:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
