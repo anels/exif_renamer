@@ -7,6 +7,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import ffmpeg
+import organize
 from PIL import ExifTags, Image
 from pillow_heif import register_heif_opener
 from tqdm import tqdm
@@ -202,6 +203,12 @@ def main():
     )
     parser.add_argument("-p", "--path", required=True, help="Directory path to scan for files.")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose logging for debugging.")
+    parser.add_argument("--organize", action="store_true",
+                        help="Skip renaming and organize the renamed/ results into trip folders (dry run by default).")
+    parser.add_argument("--apply", action="store_true",
+                        help="With --organize: actually move files; without it only the plan is printed.")
+    parser.add_argument("--gap-hours", type=float, default=24.0,
+                        help="Max hours between photos in the same trip (default 24).")
     args = parser.parse_args()
 
     path = args.path
@@ -212,7 +219,7 @@ def main():
         sys.exit(1)
 
     current_ts = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
-    log_file_name = f"rename_{current_ts}.log"
+    log_file_name = f"organize_{current_ts}.log" if args.organize else f"rename_{current_ts}.log"
     log_file_path = os.path.join(os.path.dirname(__file__) or '.', log_file_name)
 
     log_level = logging.DEBUG if verbose else logging.INFO
@@ -236,6 +243,10 @@ def main():
     logging.info(f"Log file: {log_file_path}")
 
     register_heif_opener()
+
+    if args.organize:
+        organize.walk_and_organize(path, args.gap_hours, args.apply)
+        return
 
     errors = 0
     for root, dirs, files in os.walk(path, topdown=True):

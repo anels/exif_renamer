@@ -9,6 +9,7 @@ dependencies = [
     "pillow>=9.3.0",
     "pillow-heif>=0.8.0",
     "tqdm>=4.65",
+    "reverse_geocoder>=1.1",
 ]
 
 [project.scripts]
@@ -23,4 +24,4 @@ dev = [
 package = true
 
 [tool.setuptools]
-py-modules = ["exif_renamer"]
+py-modules = ["exif_renamer", "organize"]

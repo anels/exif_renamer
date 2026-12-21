@@ -1,0 +1,180 @@
+import datetime
+import logging
+import os
+
+import tempfile
+import unittest
+
+
+from PIL import Image
+
+import organize
+from organize import cluster, folder_name, organize_dir, plan_moves, unique_target, walk_and_organize
+
+LAS_VEGAS = (36.1719, -115.1398)
+SEATTLE = (47.6062, -122.3321)
+
+
+def fake_geolocator(lat, lon):
+    return "Vegas" if lat < 45 else "Seattle"
+
+
+def make_photo(path, dt="2024:06:01 10:00:00", coords=None):
+    import piexif
+
+    img = Image.new("RGB", (8, 8), color=(120, 120, 120))
+    exif_dict = {
+        "0th": {}, "Exif": {piexif.ExifIFD.DateTimeOriginal: dt.encode()},
+        "GPS": {}, "1st": {}, "thumbnail": None,
+    }
+    if coords:
+        lat, lon = coords
+
+        def dms(v):
+            d = int(abs(v))
+            m = int((abs(v) - d) * 60)
+            sec = int(round(((abs(v) - d) * 60 - m) * 60))
+            return ((d, 1), (m, 1), (sec, 1))
+        exif_dict["GPS"] = {
+            piexif.GPSIFD.GPSLatitudeRef: b"N" if lat >= 0 else b"S",
+            piexif.GPSIFD.GPSLatitude: dms(lat),
+            piexif.GPSIFD.GPSLongitudeRef: b"E" if lon >= 0 else b"W",
+            piexif.GPSIFD.GPSLongitude: dms(lon),
+        }
+    img.save(path, "jpeg", exif=piexif.dump(exif_dict))
+
+
+class TestCluster(unittest.TestCase):
+    def test_gap_boundary_is_inclusive(self):
+        t = datetime.datetime(2024, 6, 1, 10, 0)
+        items = [("/a", t, None), ("/b", t + datetime.timedelta(hours=24), None)]
+        self.assertEqual(len(cluster(items, gap_hours=24)), 1)
+        items[1] = ("/b", t + datetime.timedelta(hours=24, minutes=1), None)
+        self.assertEqual(len(cluster(items, gap_hours=24)), 2)
+
+    def test_input_order_does_not_matter(self):
+        late = ("/late", datetime.datetime(2024, 6, 5, 10, 0), None)
+        early = ("/early", datetime.datetime(2024, 6, 1, 10, 0), None)
+        segments = cluster([late, early], gap_hours=24)
+        self.assertEqual(segments[0][0][0], "/early")
+
+
+class TestFolderName(unittest.TestCase):
+    def _seg(self, *times, coords=LAS_VEGAS):
+        return [(f"/p{i}", t, coords) for i, t in enumerate(times)]
+
+    def test_same_day_single_date(self):
+        t = datetime.datetime(2024, 6, 1, 10, 0)
+        name = folder_name(self._seg(t, t.replace(hour=11)), fake_geolocator)
+        self.assertEqual(name, "2024-06-01 Vegas")
+
+    def test_multi_day_uses_to_format(self):
+        d1 = datetime.datetime(2024, 6, 3, 10, 0)
+        d2 = datetime.datetime(2024, 6, 4, 8, 0)
+        name = folder_name(self._seg(d1, d1.replace(hour=23), d2, coords=SEATTLE), fake_geolocator)
+        self.assertEqual(name, "2024-06-03 \u5230 06-04 Seattle")
+
+    def test_no_gps_gives_date_only(self):
+        t = datetime.datetime(2024, 6, 1, 10, 0)
+        name = folder_name(self._seg(t, coords=None), fake_geolocator)
+        self.assertEqual(name, "2024-06-01")
+
+    def test_city_slash_sanitized(self):
+        t = datetime.datetime(2024, 6, 1, 10, 0)
+        name = folder_name(self._seg(t), lambda lat, lon: "a/b:c")
+        self.assertEqual(name, "2024-06-01 a_b_c")
+
+
+class TestOrganizeDir(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+        make_photo(os.path.join(self.tmp, "a1.jpg"), "2024:06:01 10:00:00", LAS_VEGAS)
+        make_photo(os.path.join(self.tmp, "a2.jpg"), "2024:06:01 10:05:00", LAS_VEGAS)
+        make_photo(os.path.join(self.tmp, "b1.jpg"), "2024:06:03 10:00:00", SEATTLE)
+        (open(os.path.join(self.tmp, "v.mp4"), "w")).close()
+        Image.new("RGB", (8, 8)).save(os.path.join(self.tmp, "noexif.jpg"))
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_dry_run_moves_nothing(self):
+        with self.assertLogs(level=logging.INFO) as logs:
+            organize_dir(self.tmp, gap_hours=24, apply_moves=False, geolocator=fake_geolocator)
+        joined = "\n".join(logs.output)
+        self.assertIn("dry run", joined)
+        self.assertIn("2024-06-01 Vegas", joined)
+        self.assertIn("2024-06-03 Seattle", joined)
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "a1.jpg")))
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "b1.jpg")))
+
+    def test_apply_moves_and_second_run_is_noop(self):
+        with self.assertLogs(level=logging.INFO):
+            organize_dir(self.tmp, gap_hours=24, apply_moves=True, geolocator=fake_geolocator)
+        vegas = os.path.join(self.tmp, "2024-06-01 Vegas")
+        seattle = os.path.join(self.tmp, "2024-06-03 Seattle")
+        self.assertTrue(os.path.isdir(vegas) and os.path.isfile(os.path.join(vegas, "a1.jpg")))
+        self.assertTrue(os.path.isdir(seattle) and os.path.isfile(os.path.join(seattle, "b1.jpg")))
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "v.mp4")))
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "noexif.jpg")))
+        # 第二次跑：文件已在子目录里，直接目录下没有照片，不再动
+        with self.assertLogs(level=logging.INFO) as logs:
+            organize_dir(self.tmp, gap_hours=24, apply_moves=True, geolocator=fake_geolocator)
+        # 直接目录下只剩 noexif.jpg 与 v.mp4（不参与整理），照片不再被移动
+        self.assertIn("Moved: 0", "\n".join(logs.output))
+
+    def test_no_exif_photo_is_skipped_and_stays(self):
+        moves, skipped = plan_moves(self.tmp, 24.0, fake_geolocator)
+        srcs = [os.path.basename(s) for s, _d in moves]
+        self.assertNotIn("noexif.jpg", srcs)
+        self.assertNotIn("v.mp4", srcs)
+        self.assertEqual(skipped, 2)
+
+
+class TestUniqueTarget(unittest.TestCase):
+    def test_suffix_when_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "trip")
+            os.makedirs(dest)
+            open(os.path.join(dest, "x.jpg"), "w").close()
+            self.assertEqual(os.path.basename(unique_target(dest, "x.jpg")), "x-1.jpg")
+
+
+class TestWalkAndOrganize(unittest.TestCase):
+    def test_only_renamed_folders_are_touched(self):
+        with tempfile.TemporaryDirectory() as root:
+            renamed = os.path.join(root, "renamed")
+            os.makedirs(renamed)
+            make_photo(os.path.join(renamed, "a1.jpg"), "2024:06:01 10:00:00", LAS_VEGAS)
+            make_photo(os.path.join(root, "outside.jpg"), "2024:06:01 10:00:00", LAS_VEGAS)
+            with self.assertLogs(level=logging.INFO):
+                walk_and_organize(root, 24.0, True, geolocator=fake_geolocator)
+            self.assertTrue(os.path.exists(os.path.join(root, "outside.jpg")))
+            self.assertTrue(os.path.isdir(os.path.join(renamed, "2024-06-01 Vegas")))
+
+    def test_no_renamed_folders_message(self):
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertLogs(level=logging.INFO) as logs:
+                walk_and_organize(root, 24.0, False, geolocator=fake_geolocator)
+            self.assertIn("No renamed/ folders", "\n".join(logs.output))
+
+
+class TestReadPhotoInfo(unittest.TestCase):
+    def test_reads_time_and_gps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "x.jpg")
+            make_photo(p, "2024:06:01 10:00:00", LAS_VEGAS)
+            dt, coords = organize.read_photo_info(p)
+            self.assertEqual(dt, datetime.datetime(2024, 6, 1, 10, 0))
+            self.assertAlmostEqual(coords[0], LAS_VEGAS[0], places=3)
+            self.assertAlmostEqual(coords[1], LAS_VEGAS[1], places=3)
+
+    def test_bad_file_returns_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "y.jpg")
+            open(p, "w").close()
+            self.assertEqual(organize.read_photo_info(p), (None, None))
+
+
+if __name__ == "__main__":
+    unittest.main()
