@@ -7,6 +7,7 @@ default is a dry run; pass ``--apply`` to actually move files.
 import datetime
 import logging
 import os
+import re
 import shutil
 import statistics
 
@@ -54,7 +55,8 @@ def default_geolocator(lat, lon):
     """Offline reverse geocoding via reverse_geocoder (loaded on first call)."""
     import reverse_geocoder
 
-    result = reverse_geocoder.search((lat, lon))
+    # mode=1: the default mode starts a process pool on every lookup.
+    result = reverse_geocoder.search((lat, lon), mode=1, verbose=False)
     return result[0]["name"] if result else None
 
 
@@ -72,7 +74,15 @@ def cluster(items, gap_hours):
 
 
 def _sanitize_folder(name):
-    return name.replace("/", "_").replace("\\", "_").replace(":", "_")
+    # Windows rejects these characters and drops trailing dots and spaces.
+    return re.sub(r'[<>:"/\\|?*]', "_", name).rstrip(". ")
+
+
+def _central_position(coords):
+    """The photo position nearest to the median, which itself may be nowhere near a photo."""
+    lat = statistics.median(c[0] for c in coords)
+    lon = statistics.median(c[1] for c in coords)
+    return min(coords, key=lambda c: (c[0] - lat) ** 2 + (c[1] - lon) ** 2)
 
 
 def folder_name(segment, geolocator):
@@ -81,10 +91,7 @@ def folder_name(segment, geolocator):
     city = ""
     if coords and geolocator is not None:
         try:
-            city = geolocator(
-                statistics.median(c[0] for c in coords),
-                statistics.median(c[1] for c in coords),
-            ) or ""
+            city = geolocator(*_central_position(coords)) or ""
         except Exception as e:
             logging.warning(f"    Reverse geocoding failed: {e}")
     city = _sanitize_folder(str(city)).strip()
@@ -132,45 +139,57 @@ def unique_target(dest_dir, name):
 
 
 def organize_dir(directory, gap_hours, apply_moves, geolocator):
+    """Plan or apply the moves for one folder; return the number of failed moves."""
     moves, skipped = plan_moves(directory, gap_hours, geolocator)
     if not moves and not skipped:
         logging.info(f"    {directory}: nothing to organize.")
-        return
+        return 0
     if not apply_moves:
         for src, dest_dir in moves:
             logging.info(f"    [dry-run] {os.path.basename(src)} => {os.path.basename(dest_dir)}/")
         logging.info(f"    {directory}: planned {len(moves)} moves, {skipped} skipped (dry run; pass --apply to move).")
-        return
+        return 0
     moved = 0
+    errors = 0
     for src, dest_dir in moves:
         if os.path.abspath(os.path.dirname(src)) == os.path.abspath(dest_dir):
             continue
-        os.makedirs(dest_dir, exist_ok=True)
-        target = unique_target(dest_dir, os.path.basename(src))
         try:
+            os.makedirs(dest_dir, exist_ok=True)
+            target = unique_target(dest_dir, os.path.basename(src))
             shutil.move(src, target)
         except OSError as e:
             logging.error(f"    Error moving {src}: {e}")
+            errors += 1
             continue
         # Log each move as it happens: the log is the record of the move.
         logging.info(f"    {os.path.basename(src)} => {os.path.basename(dest_dir)}/{os.path.basename(target)}")
         moved += 1
-    logging.info(f"    Finished organizing {directory}. Moved: {moved}, Skipped: {skipped}.")
+    logging.info(f"    Finished organizing {directory}. Moved: {moved}, Skipped: {skipped}, Errors: {errors}.")
+    return errors
 
 
 def walk_and_organize(root, gap_hours, apply_moves, geolocator=None):
+    """Organize every renamed/ folder under root; return the number of errors."""
     if geolocator is None:
         geolocator = default_geolocator
     renamed_dirs = []
-    for dirpath, _dirnames, _filenames in os.walk(root):
+    # abspath: "renamed/" and "." have no usable basename.
+    for dirpath, _dirnames, _filenames in os.walk(os.path.abspath(root)):
         if os.path.basename(dirpath) == "renamed":
             renamed_dirs.append(dirpath)
     if not renamed_dirs:
         logging.info(
             f"No renamed/ folders under {root}; run the renamer first, or point -p at a renamed folder."
         )
-        return
+        return 0
+    errors = 0
     for directory in renamed_dirs:
         logging.info(f"Organizing {directory}...")
-        organize_dir(directory, gap_hours, apply_moves, geolocator)
-    logging.info(f"Organize complete ({'applied' if apply_moves else 'dry run'}).")
+        try:
+            errors += organize_dir(directory, gap_hours, apply_moves, geolocator)
+        except OSError as e:
+            errors += 1
+            logging.error(f"Error organizing {directory}: {e}")
+    logging.info(f"Organize complete ({'applied' if apply_moves else 'dry run'}). Errors: {errors}")
+    return errors

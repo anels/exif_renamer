@@ -1,13 +1,15 @@
+import contextlib
 import datetime
+import io
 import logging
 import os
-
 import tempfile
 import unittest
-
+from unittest import mock
 
 from PIL import Image
 
+import exif_renamer
 import organize
 from organize import cluster, folder_name, organize_dir, plan_moves, unique_target, walk_and_organize
 
@@ -20,13 +22,8 @@ def fake_geolocator(lat, lon):
 
 
 def make_photo(path, dt="2024:06:01 10:00:00", coords=None):
-    import piexif
-
-    img = Image.new("RGB", (8, 8), color=(120, 120, 120))
-    exif_dict = {
-        "0th": {}, "Exif": {piexif.ExifIFD.DateTimeOriginal: dt.encode()},
-        "GPS": {}, "1st": {}, "thumbnail": None,
-    }
+    exif = Image.Exif()
+    exif[0x8769] = {0x9003: dt}  # Exif IFD: DateTimeOriginal
     if coords:
         lat, lon = coords
 
@@ -34,14 +31,22 @@ def make_photo(path, dt="2024:06:01 10:00:00", coords=None):
             d = int(abs(v))
             m = int((abs(v) - d) * 60)
             sec = int(round(((abs(v) - d) * 60 - m) * 60))
-            return ((d, 1), (m, 1), (sec, 1))
-        exif_dict["GPS"] = {
-            piexif.GPSIFD.GPSLatitudeRef: b"N" if lat >= 0 else b"S",
-            piexif.GPSIFD.GPSLatitude: dms(lat),
-            piexif.GPSIFD.GPSLongitudeRef: b"E" if lon >= 0 else b"W",
-            piexif.GPSIFD.GPSLongitude: dms(lon),
+            return (float(d), float(m), float(sec))
+        exif[0x8825] = {  # GPS IFD
+            1: "N" if lat >= 0 else "S",
+            2: dms(lat),
+            3: "E" if lon >= 0 else "W",
+            4: dms(lon),
         }
-    img.save(path, "jpeg", exif=piexif.dump(exif_dict))
+    img = Image.new("RGB", (8, 8), color=(120, 120, 120))
+    img.save(path, "jpeg", exif=exif.tobytes())
+
+
+def run_main(*argv):
+    with mock.patch.object(exif_renamer.logging, "basicConfig"):
+        with mock.patch.object(exif_renamer.logging, "FileHandler"):
+            with mock.patch.object(exif_renamer.sys, "argv", ["exif-renamer", *argv]):
+                exif_renamer.main()
 
 
 class TestCluster(unittest.TestCase):
@@ -83,6 +88,27 @@ class TestFolderName(unittest.TestCase):
         t = datetime.datetime(2024, 6, 1, 10, 0)
         name = folder_name(self._seg(t), lambda lat, lon: "a/b:c")
         self.assertEqual(name, "2024-06-01 a_b_c")
+
+    def test_city_names_from_dataset_are_valid_on_windows(self):
+        t = datetime.datetime(2024, 6, 1, 10, 0)
+        cases = (('T"boli', "T_boli"), ("Washington, D.C.", "Washington, D.C"), ("a<b>|?*\\", "a_b_____"))
+        for city, expected in cases:
+            with self.subTest(city=city):
+                self.assertEqual(folder_name(self._seg(t), lambda lat, lon: city), f"2024-06-01 {expected}")
+
+    def test_city_lookup_uses_a_real_photo_position(self):
+        t = datetime.datetime(2024, 6, 1, 10, 0)
+        cases = (
+            ([LAS_VEGAS, SEATTLE], (LAS_VEGAS, SEATTLE)),  # equally far from the median: either is right
+            ([LAS_VEGAS, LAS_VEGAS, SEATTLE], (LAS_VEGAS,)),
+            ([LAS_VEGAS, None], (LAS_VEGAS,)),
+        )
+        for coords, allowed in cases:
+            with self.subTest(coords=coords):
+                geolocator = mock.Mock(return_value="City")
+                folder_name([(f"/p{i}", t, c) for i, c in enumerate(coords)], geolocator)
+                geolocator.assert_called_once()
+                self.assertIn(geolocator.call_args[0], allowed)
 
 
 class TestOrganizeDir(unittest.TestCase):
@@ -152,6 +178,16 @@ class TestWalkAndOrganize(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(root, "outside.jpg")))
             self.assertTrue(os.path.isdir(os.path.join(renamed, "2024-06-01 Vegas")))
 
+    def test_path_may_be_the_renamed_folder_itself(self):
+        with tempfile.TemporaryDirectory() as root:
+            renamed = os.path.join(root, "renamed")
+            os.makedirs(renamed)
+            make_photo(os.path.join(renamed, "a1.jpg"), coords=LAS_VEGAS)
+            for path in (renamed, renamed + "/", os.path.join(renamed, ".")):
+                with self.subTest(path=path), self.assertLogs(level=logging.INFO) as logs:
+                    walk_and_organize(path, 24.0, False, geolocator=fake_geolocator)
+                    self.assertIn("planned 1 moves", "\n".join(logs.output))
+
     def test_no_renamed_folders_message(self):
         with tempfile.TemporaryDirectory() as root:
             with self.assertLogs(level=logging.INFO) as logs:
@@ -169,11 +205,120 @@ class TestReadPhotoInfo(unittest.TestCase):
             self.assertAlmostEqual(coords[0], LAS_VEGAS[0], places=3)
             self.assertAlmostEqual(coords[1], LAS_VEGAS[1], places=3)
 
+    def test_reads_southern_and_eastern_hemispheres(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "x.jpg")
+            make_photo(p, coords=(-33.8688, 151.2093))
+            _dt, coords = organize.read_photo_info(p)
+            self.assertAlmostEqual(coords[0], -33.8688, places=3)
+            self.assertAlmostEqual(coords[1], 151.2093, places=3)
+
     def test_bad_file_returns_none(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = os.path.join(tmp, "y.jpg")
             open(p, "w").close()
             self.assertEqual(organize.read_photo_info(p), (None, None))
+
+
+class TestFailures(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = self._tmp.name
+        self.dirs = []
+        for parent in ("A", "B"):
+            renamed = os.path.join(self.root, parent, "renamed")
+            os.makedirs(renamed)
+            make_photo(os.path.join(renamed, "x.jpg"), coords=LAS_VEGAS)
+            self.dirs.append(renamed)
+
+    def test_existing_photo_in_trip_folder_is_not_overwritten(self):
+        trip = os.path.join(self.dirs[0], "2024-06-01 Vegas")
+        os.makedirs(trip)
+        with open(os.path.join(trip, "x.jpg"), "w") as f:
+            f.write("old")
+        organize_dir(self.dirs[0], 24, True, fake_geolocator)
+        self.assertEqual(sorted(os.listdir(trip)), ["x-1.jpg", "x.jpg"])
+        with open(os.path.join(trip, "x.jpg")) as f:
+            self.assertEqual(f.read(), "old")
+
+    def test_uncreatable_folder_is_counted_and_others_continue(self):
+        # A plain file already has the trip folder's name, so makedirs fails.
+        open(os.path.join(self.dirs[0], "2024-06-01 Vegas"), "w").close()
+        with self.assertLogs(level=logging.INFO) as logs:
+            errors = walk_and_organize(self.root, 24, True, fake_geolocator)
+        self.assertEqual(errors, 1)
+        self.assertIn("Errors: 1", "\n".join(logs.output))
+        self.assertTrue(os.path.exists(os.path.join(self.dirs[0], "x.jpg")))
+        self.assertTrue(os.path.exists(os.path.join(self.dirs[1], "2024-06-01 Vegas", "x.jpg")))
+
+    def test_failed_move_is_counted(self):
+        with mock.patch.object(organize.shutil, "move", side_effect=PermissionError("locked")):
+            self.assertEqual(organize_dir(self.dirs[0], 24, True, fake_geolocator), 1)
+
+    def test_unreadable_folder_does_not_abort_walk(self):
+        real_listdir = os.listdir
+
+        def fake_listdir(path):
+            if os.path.basename(os.path.dirname(path)) == "A":
+                raise PermissionError("denied")
+            return real_listdir(path)
+
+        with mock.patch.object(organize.os, "listdir", side_effect=fake_listdir):
+            self.assertEqual(walk_and_organize(self.root, 24, True, fake_geolocator), 1)
+        self.assertTrue(os.path.exists(os.path.join(self.dirs[1], "2024-06-01 Vegas", "x.jpg")))
+
+    def test_geolocator_failure_falls_back_to_date(self):
+        def broken(lat, lon):
+            raise RuntimeError("boom")
+
+        organize_dir(self.dirs[0], 24, True, broken)
+        self.assertTrue(os.path.exists(os.path.join(self.dirs[0], "2024-06-01", "x.jpg")))
+
+
+class TestCli(unittest.TestCase):
+    def test_organize_errors_exit_nonzero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(organize, "walk_and_organize", return_value=2) as walk:
+                with self.assertRaises(SystemExit) as exit_info:
+                    run_main("-p", tmp, "--organize", "--apply", "--gap-hours", "6")
+            walk.assert_called_once_with(tmp, 6.0, True)
+            self.assertEqual(exit_info.exception.code, 1)
+
+    def test_organize_success_does_not_rename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(organize, "walk_and_organize", return_value=0) as walk:
+                with mock.patch.object(exif_renamer, "scan_dir") as scan:
+                    run_main("-p", tmp, "--organize")
+            walk.assert_called_once_with(tmp, 24.0, False)
+            scan.assert_not_called()
+
+    def test_apply_without_organize_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(exif_renamer, "scan_dir") as scan:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as exit_info:
+                        run_main("-p", tmp, "--apply")
+            self.assertEqual(exit_info.exception.code, 2)
+            scan.assert_not_called()
+
+    def test_invalid_gap_hours_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for value in ("nan", "inf", "1e12", "-1", "abc"):
+                with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as exit_info:
+                        run_main("-p", tmp, "--organize", f"--gap-hours={value}")
+                    self.assertEqual(exit_info.exception.code, 2)
+
+
+class TestDefaultGeolocator(unittest.TestCase):
+    def test_uses_single_process_lookup(self):
+        fake = mock.Mock()
+        fake.search.return_value = [{"name": "Las Vegas"}]
+        with mock.patch.dict("sys.modules", {"reverse_geocoder": fake}):
+            self.assertEqual(organize.default_geolocator(*LAS_VEGAS), "Las Vegas")
+        # The library default (mode=2) starts a process pool on every lookup.
+        fake.search.assert_called_once_with(LAS_VEGAS, mode=1, verbose=False)
 
 
 if __name__ == "__main__":
