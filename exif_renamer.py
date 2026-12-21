@@ -213,7 +213,8 @@ def main():
         description="Rename image and video files based on EXIF/metadata creation time."
     )
     parser.add_argument("-p", "--path", required=True, help="Directory path to scan for files.")
-    parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose logging for debugging.")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="Also warn about files without a capture time.")
     parser.add_argument("--organize", action="store_true",
                         help="Skip renaming and organize the renamed/ results into trip folders (dry run by default).")
     parser.add_argument("--apply", action="store_true",
@@ -236,14 +237,15 @@ def main():
     log_file_name = f"organize_{current_ts}.log" if args.organize else f"rename_{current_ts}.log"
     log_file_path = os.path.join(os.path.dirname(__file__) or '.', log_file_name)
 
-    log_level = logging.DEBUG if verbose else logging.INFO
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
     logging.basicConfig(
-        level=log_level,
+        # -v turns on the extra warnings in the code; DEBUG here would also
+        # dump Pillow's per-tag EXIF output into the log.
+        level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
         handlers=[
@@ -265,8 +267,11 @@ def main():
 
     errors = 0
     for root, dirs, files in os.walk(path, topdown=True):
-        if 'renamed' in dirs:
-            dirs.remove('renamed')
+        # Skip this tool's output and hidden app caches (.photo_cull, .thumbnails).
+        hidden = [d for d in dirs if d.startswith('.')]
+        if hidden:
+            logging.info(f"Skipping hidden directories in {root}: {', '.join(hidden)}")
+        dirs[:] = [d for d in dirs if d != 'renamed' and not d.startswith('.')]
         logging.info(f"Scanning {root}...")
         try:
             scan_dir(root, verbose)

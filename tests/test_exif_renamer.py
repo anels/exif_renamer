@@ -1,4 +1,5 @@
 import datetime
+import logging
 import os
 import tempfile
 import unittest
@@ -143,6 +144,17 @@ class TestFallbacks(unittest.TestCase):
         expected = datetime.datetime(2024, 6, 1, 12, tzinfo=datetime.timezone.utc).astimezone()
         self.assertEqual(dt, expected)
 
+    def _main(self, tmp, argv=()):
+        """Run main() with logging and the HEIF opener stubbed; return the basicConfig mock."""
+        with mock.patch.object(exif_renamer, "register_heif_opener"):
+            with mock.patch.object(exif_renamer.logging, "FileHandler"):
+                with mock.patch.object(exif_renamer.logging, "basicConfig") as basic_config:
+                    with mock.patch.object(
+                        exif_renamer.sys, "argv", ["exif-renamer", "-p", tmp, *argv]
+                    ):
+                        exif_renamer.main()
+        return basic_config
+
     def test_scan_error_does_not_abort_walk(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, "sub"))
@@ -154,15 +166,28 @@ class TestFallbacks(unittest.TestCase):
                     raise OSError("boom")
 
             with mock.patch.object(exif_renamer, "scan_dir", side_effect=fake_scan):
-                with mock.patch.object(exif_renamer.logging, "basicConfig"):
-                    with mock.patch.object(exif_renamer, "register_heif_opener"):
-                        with mock.patch.object(
-                            exif_renamer.sys, "argv", ["exif-renamer", "-p", tmp]
-                        ):
-                            with self.assertRaises(SystemExit) as exit_info:
-                                exif_renamer.main()
+                with self.assertRaises(SystemExit) as exit_info:
+                    self._main(tmp)
             self.assertEqual(len(seen), 2)
             self.assertEqual(exit_info.exception.code, 1)
+
+    def test_hidden_and_renamed_directories_are_not_scanned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, ".cache"))
+            os.makedirs(os.path.join(tmp, "renamed"))
+            os.makedirs(os.path.join(tmp, "normal"))
+            seen = []
+            with mock.patch.object(
+                exif_renamer, "scan_dir", side_effect=lambda root, verbose: seen.append(root)
+            ):
+                self._main(tmp)
+            self.assertEqual(sorted(seen), sorted([tmp, os.path.join(tmp, "normal")]))
+
+    def test_verbose_does_not_raise_the_log_level_to_debug(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(exif_renamer, "scan_dir"):
+                basic_config = self._main(tmp, ["-v"])
+        self.assertEqual(basic_config.call_args.kwargs["level"], logging.INFO)
 
     def test_already_named_file_stays_in_place(self):
         with tempfile.TemporaryDirectory() as tmp:

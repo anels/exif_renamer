@@ -35,7 +35,7 @@ uv run exif-renamer -p <目录路径> [-v]
 ```
 
 - `-p` / `--path`：必填，要处理的目录。
-- `-v` / `--verbose`：输出详细日志。
+- `-v` / `--verbose`：额外提示没有拍摄时间的文件。
 
 ## 旅行整理（organize）
 
