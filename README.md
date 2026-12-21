@@ -11,15 +11,20 @@
 - 文件被**移动**到原目录下的 `renamed` 子文件夹，子目录会递归处理。
 - 同名文件按原文件名顺序追加 `-1`、`-2` 序号，避免覆盖。
 - 每次移动都会立即写入日志 `rename_<时间戳>.log`（位于脚本所在目录），这是原文件名的唯一记录。
+- `--organize`：不重命名，改为把 `renamed` 结果按旅行分文件夹（见下节）。
 
 文件名格式：`2024-06-01 12.00.00 Canon_EOS_R5.jpg`
 
 ## 安装
 
-需要 [uv](https://docs.astral.sh/uv/) 和 ffmpeg（Windows）：
+需要 [uv](https://docs.astral.sh/uv/) 和 ffmpeg：
 
 ```
+# Windows
 scoop install uv ffmpeg
+# Mac
+brew install uv ffmpeg
+
 uv sync
 ```
 
@@ -31,6 +36,26 @@ uv run exif-renamer -p <目录路径> [-v]
 
 - `-p` / `--path`：必填，要处理的目录。
 - `-v` / `--verbose`：输出详细日志。
+
+## 旅行整理（organize）
+
+重命名之后，把 `renamed` 结果按旅行归档成“日期 + 目的地”文件夹：
+
+```
+uv run exif-renamer -p <目录路径> --organize            # dry-run，只打印移动计划
+uv run exif-renamer -p <目录路径> --organize --apply    # 真正移动
+```
+
+- 只处理 `renamed` 文件夹里的照片（jpg/jpeg/heic/cr2/png），且只处理该层直接文件；视频和没有 EXIF 拍摄时间的照片原地不动。
+- 按拍摄时间切段，默认间隔超过 24 小时算新一段（`--gap-hours` 可调）。
+- 取段内最靠近 GPS 中位数的照片位置，用 reverse_geocoder 离线反查城市名，文件夹命名 `2024-06-01 到 06-05 Las Vegas`；
+  没有 GPS 时退化为纯日期 `2024-06-01`，只有一天时不再写“到”。
+- 城市名是英文，取离该位置最近的城镇，不一定是所属大城市。
+- 城市数据集随 reverse_geocoder 一起安装，查询完全离线。
+- 同一天的多段如果城市也相同，会放进同一个文件夹。
+- 每次运行只对还留在 `renamed` 里的照片分段，不会并入已有的旅行；建议导入全部照片后再加 `--apply`。
+- 有照片移动失败时会继续处理其余照片，并以退出码 1 结束。
+- 每次移动立即写日志 `organize_<时间戳>.log`（脚本所在目录）；dry-run 不动任何文件。
 
 ## 开发
 

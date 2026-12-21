@@ -1,0 +1,195 @@
+"""Travel organizing: cluster renamed photos by capture time into trip folders.
+
+Runs on the renamer's own output (folders named ``renamed``). Photos without
+EXIF capture time stay where they are. Videos are left alone in v1. The
+default is a dry run; pass ``--apply`` to actually move files.
+"""
+import datetime
+import logging
+import os
+import re
+import shutil
+import statistics
+
+from PIL import ExifTags, Image
+
+IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".heic", ".cr2", ".png"})
+
+
+def _dms_to_deg(dms):
+    return float(dms[0]) + float(dms[1]) / 60.0 + float(dms[2]) / 3600.0
+
+
+def read_photo_info(file_path):
+    """Return (capture_datetime, (lat, lon) or None); (None, None) when absent."""
+    dt = None
+    coords = None
+    try:
+        with Image.open(file_path) as img:
+            exif = img.getexif()
+            try:
+                exif_ifd = exif.get_ifd(ExifTags.IFD.Exif)
+            except Exception:
+                exif_ifd = {}
+            raw = exif_ifd.get(0x9003) or exif.get(0x0132)
+            if raw:
+                raw = str(raw).strip().strip("\x00")
+                dt = datetime.datetime.strptime(raw, "%Y:%m:%d %H:%M:%S")
+            try:
+                gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
+                lat_dms, lat_ref = gps_ifd.get(2), gps_ifd.get(1)
+                lon_dms, lon_ref = gps_ifd.get(4), gps_ifd.get(3)
+                if lat_dms and lon_dms and lat_ref and lon_ref:
+                    lat = _dms_to_deg(lat_dms) * (1 if str(lat_ref).upper().startswith("N") else -1)
+                    lon = _dms_to_deg(lon_dms) * (1 if str(lon_ref).upper().startswith("E") else -1)
+                    if abs(lat) <= 90 and abs(lon) <= 180:
+                        coords = (lat, lon)
+            except Exception:
+                coords = None
+    except Exception as e:
+        logging.warning(f"    Error reading EXIF from {file_path}: {e}")
+    return dt, coords
+
+
+def default_geolocator(lat, lon):
+    """Offline reverse geocoding via reverse_geocoder (loaded on first call)."""
+    import reverse_geocoder
+
+    # mode=1: the default mode starts a process pool on every lookup.
+    result = reverse_geocoder.search((lat, lon), mode=1, verbose=False)
+    return result[0]["name"] if result else None
+
+
+def cluster(items, gap_hours):
+    """items: [(path, dt, coords)] -> segments sorted by capture time."""
+    items = sorted(items, key=lambda it: it[1])
+    gap = datetime.timedelta(hours=gap_hours)
+    segments = []
+    for item in items:
+        if segments and item[1] - segments[-1][-1][1] <= gap:
+            segments[-1].append(item)
+        else:
+            segments.append([item])
+    return segments
+
+
+def _sanitize_folder(name):
+    # Windows rejects these characters and drops trailing dots and spaces.
+    return re.sub(r'[<>:"/\\|?*]', "_", name).rstrip(". ")
+
+
+def _central_position(coords):
+    """The photo position nearest to the median, which itself may be nowhere near a photo."""
+    lat = statistics.median(c[0] for c in coords)
+    lon = statistics.median(c[1] for c in coords)
+    return min(coords, key=lambda c: (c[0] - lat) ** 2 + (c[1] - lon) ** 2)
+
+
+def folder_name(segment, geolocator):
+    first, last = segment[0][1], segment[-1][1]
+    coords = [it[2] for it in segment if it[2] is not None]
+    city = ""
+    if coords and geolocator is not None:
+        try:
+            city = geolocator(*_central_position(coords)) or ""
+        except Exception as e:
+            logging.warning(f"    Reverse geocoding failed: {e}")
+    city = _sanitize_folder(str(city)).strip()
+    if first.date() == last.date():
+        base = first.strftime("%Y-%m-%d")
+    else:
+        base = f"{first.strftime('%Y-%m-%d')} \u5230 {last.strftime('%m-%d')}"
+    return f"{base} {city}".strip()
+
+
+def plan_moves(directory, gap_hours, geolocator):
+    """Return (moves, skipped): moves is [(src, dest_dir)], photos only."""
+    items = []
+    skipped = 0
+    for name in sorted(os.listdir(directory)):
+        src = os.path.join(directory, name)
+        if not os.path.isfile(src):
+            continue
+        ext = os.path.splitext(name)[1].lower()
+        if ext not in IMAGE_EXTENSIONS:
+            skipped += 1
+            continue
+        dt, coords = read_photo_info(src)
+        if dt is None:
+            logging.warning(f"    [{name}] No EXIF capture time; left in place.")
+            skipped += 1
+            continue
+        items.append((src, dt, coords))
+    moves = []
+    for segment in cluster(items, gap_hours):
+        dest_dir = os.path.join(directory, folder_name(segment, geolocator))
+        for src, _dt, _coords in segment:
+            moves.append((src, dest_dir))
+    return moves, skipped
+
+
+def unique_target(dest_dir, name):
+    target = os.path.join(dest_dir, name)
+    stem, ext = os.path.splitext(name)
+    n = 0
+    while os.path.exists(target):
+        n += 1
+        target = os.path.join(dest_dir, f"{stem}-{n}{ext}")
+    return target
+
+
+def organize_dir(directory, gap_hours, apply_moves, geolocator):
+    """Plan or apply the moves for one folder; return the number of failed moves."""
+    moves, skipped = plan_moves(directory, gap_hours, geolocator)
+    if not moves and not skipped:
+        logging.info(f"    {directory}: nothing to organize.")
+        return 0
+    if not apply_moves:
+        for src, dest_dir in moves:
+            logging.info(f"    [dry-run] {os.path.basename(src)} => {os.path.basename(dest_dir)}/")
+        logging.info(f"    {directory}: planned {len(moves)} moves, {skipped} skipped (dry run; pass --apply to move).")
+        return 0
+    moved = 0
+    errors = 0
+    for src, dest_dir in moves:
+        if os.path.abspath(os.path.dirname(src)) == os.path.abspath(dest_dir):
+            continue
+        try:
+            os.makedirs(dest_dir, exist_ok=True)
+            target = unique_target(dest_dir, os.path.basename(src))
+            shutil.move(src, target)
+        except OSError as e:
+            logging.error(f"    Error moving {src}: {e}")
+            errors += 1
+            continue
+        # Log each move as it happens: the log is the record of the move.
+        logging.info(f"    {os.path.basename(src)} => {os.path.basename(dest_dir)}/{os.path.basename(target)}")
+        moved += 1
+    logging.info(f"    Finished organizing {directory}. Moved: {moved}, Skipped: {skipped}, Errors: {errors}.")
+    return errors
+
+
+def walk_and_organize(root, gap_hours, apply_moves, geolocator=None):
+    """Organize every renamed/ folder under root; return the number of errors."""
+    if geolocator is None:
+        geolocator = default_geolocator
+    renamed_dirs = []
+    # abspath: "renamed/" and "." have no usable basename.
+    for dirpath, _dirnames, _filenames in os.walk(os.path.abspath(root)):
+        if os.path.basename(dirpath) == "renamed":
+            renamed_dirs.append(dirpath)
+    if not renamed_dirs:
+        logging.info(
+            f"No renamed/ folders under {root}; run the renamer first, or point -p at a renamed folder."
+        )
+        return 0
+    errors = 0
+    for directory in renamed_dirs:
+        logging.info(f"Organizing {directory}...")
+        try:
+            errors += organize_dir(directory, gap_hours, apply_moves, geolocator)
+        except OSError as e:
+            errors += 1
+            logging.error(f"Error organizing {directory}: {e}")
+    logging.info(f"Organize complete ({'applied' if apply_moves else 'dry run'}). Errors: {errors}")
+    return errors

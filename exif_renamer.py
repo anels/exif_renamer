@@ -7,6 +7,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import ffmpeg
+import organize
 from PIL import ExifTags, Image
 from pillow_heif import register_heif_opener
 from tqdm import tqdm
@@ -196,13 +197,33 @@ def scan_dir(directory, verbose):
     logging.info(f"\nFinished processing {directory}. Renamed: {count}, Skipped/Errors: {skipped}")
 
 
+def _gap_hours(value):
+    try:
+        hours = float(value)
+        datetime.timedelta(hours=hours)  # rejects nan, inf and out-of-range values
+    except (ValueError, OverflowError):
+        raise argparse.ArgumentTypeError(f"invalid number of hours: {value!r}")
+    if hours < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return hours
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Rename image and video files based on EXIF/metadata creation time."
     )
     parser.add_argument("-p", "--path", required=True, help="Directory path to scan for files.")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose logging for debugging.")
+    parser.add_argument("--organize", action="store_true",
+                        help="Skip renaming and organize the renamed/ results into trip folders (dry run by default).")
+    parser.add_argument("--apply", action="store_true",
+                        help="With --organize: actually move files; without it only the plan is printed.")
+    parser.add_argument("--gap-hours", type=_gap_hours, default=24.0,
+                        help="Max hours between photos in the same trip (default 24).")
     args = parser.parse_args()
+    if args.apply and not args.organize:
+        # Without this, "--apply" alone would run the rename instead.
+        parser.error("--apply requires --organize")
 
     path = args.path
     verbose = args.verbose
@@ -212,7 +233,7 @@ def main():
         sys.exit(1)
 
     current_ts = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
-    log_file_name = f"rename_{current_ts}.log"
+    log_file_name = f"organize_{current_ts}.log" if args.organize else f"rename_{current_ts}.log"
     log_file_path = os.path.join(os.path.dirname(__file__) or '.', log_file_name)
 
     log_level = logging.DEBUG if verbose else logging.INFO
@@ -236,6 +257,11 @@ def main():
     logging.info(f"Log file: {log_file_path}")
 
     register_heif_opener()
+
+    if args.organize:
+        if organize.walk_and_organize(path, args.gap_hours, args.apply):
+            sys.exit(1)
+        return
 
     errors = 0
     for root, dirs, files in os.walk(path, topdown=True):
