@@ -146,7 +146,7 @@ class TestOrganizeDir(unittest.TestCase):
         # 第二次跑：文件已在子目录里，直接目录下没有照片，不再动
         with self.assertLogs(level=logging.INFO) as logs:
             organize_dir(self.tmp, gap_hours=24, apply_moves=True, geolocator=fake_geolocator)
-        # 直接目录下只剩 noexif.jpg 与 v.mp4（不参与整理），照片不再被移动
+        # 直接目录下只剩 noexif.jpg 与 v.mp4（都没有拍摄时间，被跳过），照片不再被移动
         self.assertIn("Moved: 0", "\n".join(logs.output))
 
     def test_no_exif_photo_is_skipped_and_stays(self):
@@ -155,6 +155,40 @@ class TestOrganizeDir(unittest.TestCase):
         self.assertNotIn("noexif.jpg", srcs)
         self.assertNotIn("v.mp4", srcs)
         self.assertEqual(skipped, 2)
+
+
+class TestVideos(unittest.TestCase):
+    def test_video_joins_its_time_segment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            make_photo(os.path.join(tmp, "a.jpg"), "2024:06:01 10:00:00", LAS_VEGAS)
+            open(os.path.join(tmp, "v.mp4"), "w").close()
+            # Naive + astimezone() keeps the wall time 10:05 on any machine timezone.
+            video_time = datetime.datetime(2024, 6, 1, 10, 5).astimezone()
+            geolocator = mock.Mock(return_value="Vegas")
+            with mock.patch.object(exif_renamer, "get_video_creation_time", return_value=video_time):
+                with self.assertLogs(level=logging.INFO):
+                    organize_dir(tmp, 24, True, geolocator)
+            trip = os.path.join(tmp, "2024-06-01 Vegas")
+            self.assertEqual(sorted(os.listdir(trip)), ["a.jpg", "v.mp4"])
+            # The video has no coords, so the city comes from the photo.
+            lat, lon = geolocator.call_args[0]
+            self.assertAlmostEqual(lat, LAS_VEGAS[0], places=2)
+            self.assertAlmostEqual(lon, LAS_VEGAS[1], places=2)
+
+    def test_video_without_time_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            open(os.path.join(tmp, "v.mp4"), "w").close()
+            with mock.patch.object(exif_renamer, "get_video_creation_time", return_value=None):
+                with self.assertLogs(level="WARNING") as logs:
+                    moves, skipped = plan_moves(tmp, 24.0, fake_geolocator)
+            self.assertIn("v.mp4", "\n".join(logs.output))
+            self.assertEqual((moves, skipped), ([], 1))
+
+    def test_unknown_extension_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            open(os.path.join(tmp, "notes.txt"), "w").close()
+            moves, skipped = plan_moves(tmp, 24.0, fake_geolocator)
+            self.assertEqual((moves, skipped), ([], 1))
 
 
 class TestUniqueTarget(unittest.TestCase):

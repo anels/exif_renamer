@@ -46,7 +46,7 @@ uv run exif-renamer -p <目录路径> --organize            # dry-run，只打�
 uv run exif-renamer -p <目录路径> --organize --apply    # 真正移动
 ```
 
-- 只处理 `renamed` 文件夹里的照片（jpg/jpeg/heic/cr2/png），且只处理该层直接文件；视频和没有 EXIF 拍摄时间的照片原地不动。
+- 只处理 `renamed` 文件夹里的照片和视频（jpg/jpeg/heic/cr2/png/mp4/mov），且只处理该层直接文件；视频按 creation_time 参与分段（没有 GPS，时间按运行机器的时区），没有拍摄时间的文件原地不动。
 - 按拍摄时间切段，默认间隔超过 24 小时算新一段（`--gap-hours` 可调）。
 - 取段内最靠近 GPS 中位数的照片位置，用 reverse_geocoder 离线反查城市名，文件夹命名 `2024-06-01 to 06-05 Las Vegas`；
   没有 GPS 时退化为纯日期 `2024-06-01`，只有一天时只写日期。

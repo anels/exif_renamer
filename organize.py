@@ -1,8 +1,9 @@
-"""Travel organizing: cluster renamed photos by capture time into trip folders.
+"""Travel organizing: cluster renamed media by capture time into trip folders.
 
-Runs on the renamer's own output (folders named ``renamed``). Photos without
-EXIF capture time stay where they are. Videos are left alone in v1. The
-default is a dry run; pass ``--apply`` to actually move files.
+Runs on the renamer's own output (folders named ``renamed``). Files without a
+capture time stay where they are. Photos use EXIF (and GPS for the city);
+videos use their creation time and have no GPS. The default is a dry run; pass
+``--apply`` to actually move files.
 """
 import datetime
 import logging
@@ -14,6 +15,7 @@ import statistics
 from PIL import ExifTags, Image
 
 IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".heic", ".cr2", ".png"})
+VIDEO_EXTENSIONS = frozenset({".mp4", ".mov"})
 
 
 def _dms_to_deg(dms):
@@ -49,6 +51,18 @@ def read_photo_info(file_path):
     except Exception as e:
         logging.warning(f"    Error reading EXIF from {file_path}: {e}")
     return dt, coords
+
+
+def read_video_info(file_path):
+    """Return (capture_datetime, None) for a video; local naive time like EXIF."""
+    try:
+        from exif_renamer import get_video_creation_time  # local: exif_renamer imports organize
+
+        dt = get_video_creation_time(file_path)
+        return (dt.replace(tzinfo=None) if dt else None), None
+    except Exception as e:
+        logging.warning(f"    Error reading video time from {file_path}: {e}")
+        return None, None
 
 
 def default_geolocator(lat, lon):
@@ -103,7 +117,7 @@ def folder_name(segment, geolocator):
 
 
 def plan_moves(directory, gap_hours, geolocator):
-    """Return (moves, skipped): moves is [(src, dest_dir)], photos only."""
+    """Return (moves, skipped): moves is [(src, dest_dir)], photos and videos."""
     items = []
     skipped = 0
     for name in sorted(os.listdir(directory)):
@@ -111,12 +125,15 @@ def plan_moves(directory, gap_hours, geolocator):
         if not os.path.isfile(src):
             continue
         ext = os.path.splitext(name)[1].lower()
-        if ext not in IMAGE_EXTENSIONS:
+        if ext in VIDEO_EXTENSIONS:
+            dt, coords = read_video_info(src)
+        elif ext in IMAGE_EXTENSIONS:
+            dt, coords = read_photo_info(src)
+        else:
             skipped += 1
             continue
-        dt, coords = read_photo_info(src)
         if dt is None:
-            logging.warning(f"    [{name}] No EXIF capture time; left in place.")
+            logging.warning(f"    [{name}] No capture time; left in place.")
             skipped += 1
             continue
         items.append((src, dt, coords))
