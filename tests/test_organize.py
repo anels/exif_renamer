@@ -77,7 +77,7 @@ class TestFolderName(unittest.TestCase):
         d1 = datetime.datetime(2024, 6, 3, 10, 0)
         d2 = datetime.datetime(2024, 6, 4, 8, 0)
         name = folder_name(self._seg(d1, d1.replace(hour=23), d2, coords=SEATTLE), fake_geolocator)
-        self.assertEqual(name, "2024-06-03 \u5230 06-04 Seattle")
+        self.assertEqual(name, "2024-06-03 to 06-04 Seattle")
 
     def test_no_gps_gives_date_only(self):
         t = datetime.datetime(2024, 6, 1, 10, 0)

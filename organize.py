@@ -98,7 +98,7 @@ def folder_name(segment, geolocator):
     if first.date() == last.date():
         base = first.strftime("%Y-%m-%d")
     else:
-        base = f"{first.strftime('%Y-%m-%d')} \u5230 {last.strftime('%m-%d')}"
+        base = f"{first.strftime('%Y-%m-%d')} to {last.strftime('%m-%d')}"
     return f"{base} {city}".strip()
 
 
