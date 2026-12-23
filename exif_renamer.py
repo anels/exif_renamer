@@ -2,13 +2,14 @@ import argparse
 import datetime
 import logging
 import os
+import re
 import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import ffmpeg
 import organize
-from PIL import ExifTags, Image
+from PIL import Image
 from pillow_heif import register_heif_opener
 from tqdm import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
@@ -18,31 +19,76 @@ VIDEO_EXTENSIONS = frozenset({".mp4", ".mov"})
 ALL_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
 
 DATE_FORMAT = "%Y-%m-%d %H.%M.%S"
+_EPOCH_FLOOR = datetime.datetime(1970, 1, 2, tzinfo=datetime.timezone.utc)
+
+
+def _text(value):
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return "" if value is None else str(value)
+
+
+def parse_exif_datetime(raw):
+    """Parse an EXIF 'YYYY:MM:DD HH:MM:SS' value; None when unusable.
+
+    Tolerates NUL/whitespace padding, trailing subseconds and hour 24 (the
+    next day), all written by real cameras.
+    """
+    match = re.match(
+        r"(\d{4}):(\d{1,2}):(\d{1,2})[\sT]+(\d{1,2}):(\d{1,2}):(\d{1,2})",
+        _text(raw).strip(" \t\r\n\x00"),
+    )
+    if not match:
+        return None
+    year, month, day, hour, minute, second = map(int, match.groups())
+    try:
+        return datetime.datetime(year, month, day, hour, minute, second)
+    except ValueError:
+        if hour != 24:
+            return None
+    try:
+        return datetime.datetime(year, month, day, 0, minute, second) + datetime.timedelta(days=1)
+    except ValueError:
+        return None
 
 
 def _parse_creation_time(dt_str):
+    """Parse ffmpeg's creation_time; None for epoch sentinels (unset clock)."""
     dt = datetime.datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
-    if dt.tzinfo is not None:
+    if dt.tzinfo is None:
+        return dt if dt >= _EPOCH_FLOOR.replace(tzinfo=None) else None
+    if dt < _EPOCH_FLOOR:
+        # 1970/1904 are what cameras with an unset clock write.
+        return None
+    try:
         # ffmpeg reports creation_time in UTC; convert to local time so video
         # filenames line up with the local-time EXIF stamps used for photos.
-        dt = dt.astimezone()
-    return dt
+        return dt.astimezone()
+    except (OSError, OverflowError):
+        # Windows rejects pre-1970 local times; treat as no metadata.
+        return None
 
 
 def get_video_creation_time(file_path):
     try:
-        streams = ffmpeg.probe(file_path)["streams"]
+        probe = ffmpeg.probe(file_path)
     except Exception:
         return None
-    for stream in streams:
-        dt_str = (stream.get("tags") or {}).get("creation_time")
+    tag_sources = [stream.get("tags") or {} for stream in probe.get("streams", [])]
+    # Some containers put creation_time only on the format.
+    tag_sources.append((probe.get("format") or {}).get("tags") or {})
+    for tags in tag_sources:
+        dt_str = tags.get("creation_time")
         if not dt_str:
             continue
         try:
-            return _parse_creation_time(dt_str)
+            dt = _parse_creation_time(dt_str)
         except ValueError:
-            # Some cameras write 0000-00-00: try the next stream.
+            # Some cameras write 0000-00-00: try the next source.
             logging.warning(f"    Ignoring unparsable creation_time {dt_str!r} for {file_path}")
+            continue
+        if dt is not None:
+            return dt
     return None
 
 
@@ -51,46 +97,56 @@ def get_image_exif_datetime(file_path, verbose):
         with Image.open(file_path) as img:
             exif = img.getexif()
             try:
-                exif_ifd = exif.get_ifd(ExifTags.IFD.Exif)
+                exif_ifd = exif.get_ifd(0x8769)  # Exif IFD; numeric keeps Pillow 9.3 working
             except Exception:
                 exif_ifd = {}
             # Prefer DateTimeOriginal (the capture time); DateTime (0x0132) is
             # the file change time and moves whenever the image is re-saved.
-            dt_str = exif_ifd.get(0x9003) or exif.get(0x0132)
-            if dt_str:
-                # EXIF strings can carry trailing null bytes or whitespace;
-                # strip so strptime does not throw and silently drop the
-                # file to the file-time fallback.
-                dt_str = dt_str.strip().strip("\x00")
-            make = exif.get(0x010F)    # Make
-            model = exif.get(0x0110)   # Model
-
-            if dt_str:
-                dt_obj = datetime.datetime.strptime(dt_str, "%Y:%m:%d %H:%M:%S")
+            # Try each source: a present but broken tag must not mask a good one.
+            dt_obj = None
+            for raw in (exif_ifd.get(0x9003), exif.get(0x0132)):
+                dt_obj = parse_exif_datetime(raw)
+                if dt_obj:
+                    break
+            if dt_obj:
                 new_name = dt_obj.strftime(DATE_FORMAT)
             else:
                 if verbose:
                     logging.warning(f"    Cannot find capture time in EXIF for {file_path}")
                 new_name = None
 
+            make = _text(exif.get(0x010F)).strip()    # Make
+            model = _text(exif.get(0x0110)).strip()   # Model
             if new_name and make and model:
-                make = make.replace(" ", "_")
-                model = model.replace(" ", "_")
-                new_name += f" {make}_{model}"
+                new_name += f" {make.replace(' ', '_')}_{model.replace(' ', '_')}"
             return new_name
     except Exception as e:
         logging.warning(f"    Error reading EXIF from {file_path}: {e}")
         return None
 
 
+def _local_datetime(timestamp):
+    try:
+        return datetime.datetime.fromtimestamp(timestamp)
+    except (OSError, OverflowError, ValueError):
+        # Windows rejects pre-1970 local timestamps; clamp instead of skipping.
+        return datetime.datetime(1970, 1, 1)
+
+
 def get_file_fallback_time(file_path):
-    mtime = datetime.datetime.fromtimestamp(os.path.getmtime(file_path))
-    ctime = datetime.datetime.fromtimestamp(os.path.getctime(file_path))
+    mtime = _local_datetime(os.path.getmtime(file_path))
+    ctime = _local_datetime(os.path.getctime(file_path))
     return min(ctime, mtime).strftime(DATE_FORMAT)
+
+
+# Windows rejects these in names; ':' is worse: "name:stream" silently writes
+# the data into an NTFS alternate data stream instead of a visible file.
+_WINDOWS_INVALID = re.compile(r'[<>:"|?*\x00-\x1f]')
 
 
 def sanitize_filename(new_name):
     new_name = new_name.replace("\x00", "")
+    new_name = _WINDOWS_INVALID.sub("_", new_name)
     # Both separators: an EXIF model like "\..\..\x" would escape the renamed folder.
     new_name = new_name.replace("/", "_").replace("\\", "_")
     new_name = new_name.replace("Canon_Canon_", "Canon_")
@@ -103,14 +159,19 @@ def sanitize_filename(new_name):
 
 
 def scan_dir(directory, verbose):
+    if os.path.normcase(os.path.basename(os.path.abspath(directory))) == os.path.normcase("renamed"):
+        # -p may point at our own output; never nest renamed/renamed.
+        logging.info(f"Skipping renamer output directory {directory}.")
+        return 0
     file_list = [
         f
         for f in os.listdir(directory)
-        if os.path.isfile(os.path.join(directory, f))
+        if not f.startswith(".")
+        and os.path.isfile(os.path.join(directory, f))
         and os.path.splitext(f)[1].lower() in ALL_EXTENSIONS
     ]
     if not file_list:
-        return
+        return 0
 
     output_path = os.path.join(directory, "renamed")
     os.makedirs(output_path, exist_ok=True)
@@ -118,6 +179,7 @@ def scan_dir(directory, verbose):
     max_workers = min(os.cpu_count() or 1, 8)
     count = 0
     skipped = 0
+    errors = 0
     next_suffix = {}
 
     def _extract_metadata(file):
@@ -158,7 +220,7 @@ def scan_dir(directory, verbose):
                 try:
                     metadata_results.append(future.result())
                 except Exception as e:
-                    skipped += 1
+                    errors += 1
                     logging.error(f"    Error processing {futures[future]}: {e}")
                 finally:
                     pbar.update(1)
@@ -173,19 +235,40 @@ def scan_dir(directory, verbose):
             continue
         key = (new_name, extension)
         dup_count = next_suffix.get(key, 0)
+        source_path = os.path.join(directory, file)
+        dst = None
         while True:
             suffix = "" if dup_count == 0 else f"-{dup_count}"
-            dst = os.path.join(output_path, f"{new_name}{suffix}{extension}")
-            if not os.path.exists(dst):
+            candidate = os.path.join(output_path, f"{new_name}{suffix}{extension}")
+            try:
+                # Reserve the name atomically: an exists() check loses the race
+                # against another run, and the move would then overwrite it.
+                fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                dup_count += 1
+                continue
+            except OSError as e:
+                logging.error(f"    Cannot reserve {os.path.basename(candidate)}: {e}")
+                errors += 1
                 break
-            dup_count += 1
+            os.close(fd)
+            dst = candidate
+            break
+        if dst is None:
+            continue
         next_suffix[key] = dup_count + 1
-        source_path = os.path.join(directory, file)
         try:
-            shutil.move(source_path, dst)
+            try:
+                os.replace(source_path, dst)  # atomic over the reservation
+            except OSError:
+                shutil.move(source_path, dst)  # cross-device
         except OSError as e:
             logging.error(f"    Error renaming {file} to {os.path.basename(dst)}: {e}")
-            skipped += 1
+            errors += 1
+            try:
+                os.unlink(dst)  # drop the empty reservation
+            except OSError:
+                pass
             continue
         # Log each move as it happens: the log is the only record of the
         # original names if the run is interrupted.
@@ -194,7 +277,10 @@ def scan_dir(directory, verbose):
 
     if not count:
         logging.info("\nNo files needed renaming in this directory.")
-    logging.info(f"\nFinished processing {directory}. Renamed: {count}, Skipped/Errors: {skipped}")
+    logging.info(
+        f"\nFinished processing {directory}. Renamed: {count}, Skipped: {skipped}, Errors: {errors}"
+    )
+    return errors
 
 
 def _gap_hours(value):
@@ -219,12 +305,15 @@ def main():
                         help="Skip renaming and organize the renamed/ results into trip folders (dry run by default).")
     parser.add_argument("--apply", action="store_true",
                         help="With --organize: actually move files; without it only the plan is printed.")
-    parser.add_argument("--gap-hours", type=_gap_hours, default=24.0,
-                        help="Max hours between photos in the same trip (default 24).")
+    parser.add_argument("--gap-hours", type=_gap_hours, default=None,
+                        help="Max hours between photos in the same trip (default 24; requires --organize).")
     args = parser.parse_args()
     if args.apply and not args.organize:
         # Without this, "--apply" alone would run the rename instead.
         parser.error("--apply requires --organize")
+    if args.gap_hours is not None and not args.organize:
+        parser.error("--gap-hours requires --organize")
+    gap_hours = 24.0 if args.gap_hours is None else args.gap_hours
 
     path = args.path
     verbose = args.verbose
@@ -235,46 +324,69 @@ def main():
 
     current_ts = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
     log_file_name = f"organize_{current_ts}.log" if args.organize else f"rename_{current_ts}.log"
-    log_file_path = os.path.join(os.path.dirname(__file__) or '.', log_file_name)
 
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
+    handlers = [logging.StreamHandler(sys.stdout)]
+    log_file_path = None
+    # The script directory first (documented), then cwd: a read-only install
+    # must not crash the tool before it does any work.
+    for log_dir in (os.path.dirname(__file__) or ".", os.getcwd()):
+        candidate = os.path.join(log_dir, log_file_name)
+        try:
+            handler = logging.FileHandler(candidate, encoding="utf-8")
+        except OSError:
+            continue
+        handlers.insert(0, handler)
+        log_file_path = candidate
+        break
     logging.basicConfig(
         # -v turns on the extra warnings in the code; DEBUG here would also
         # dump Pillow's per-tag EXIF output into the log.
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
-        handlers=[
-            logging.FileHandler(log_file_path, encoding="utf-8"),
-            logging.StreamHandler(sys.stdout),
-        ],
+        handlers=handlers,
         force=True,
     )
 
     logging.info(f"Starting scan in directory: {path}")
-    logging.info(f"Log file: {log_file_path}")
+    logging.info(f"Log file: {log_file_path or 'console only'}")
 
     register_heif_opener()
 
     if args.organize:
-        if organize.walk_and_organize(path, args.gap_hours, args.apply):
+        if organize.walk_and_organize(path, gap_hours, args.apply):
             sys.exit(1)
         return
 
+    if os.path.normcase(os.path.basename(os.path.abspath(path))) == os.path.normcase("renamed"):
+        # The whole tree is our output; renaming it again only nests folders.
+        logging.info(f"{path} is a renamer output directory; nothing to rename.")
+        return
+
     errors = 0
-    for root, dirs, files in os.walk(path, topdown=True):
+
+    def _walk_error(error):
+        nonlocal errors
+        errors += 1
+        logging.error(f"Error scanning {getattr(error, 'filename', '')}: {error}")
+
+    for root, dirs, files in os.walk(path, topdown=True, onerror=_walk_error):
         # Skip this tool's output and hidden app caches (.photo_cull, .thumbnails).
         hidden = [d for d in dirs if d.startswith('.')]
         if hidden:
             logging.info(f"Skipping hidden directories in {root}: {', '.join(hidden)}")
-        dirs[:] = [d for d in dirs if d != 'renamed' and not d.startswith('.')]
+        dirs[:] = [
+            d for d in dirs
+            if os.path.normcase(d) != os.path.normcase("renamed") and not d.startswith('.')
+        ]
         logging.info(f"Scanning {root}...")
         try:
-            scan_dir(root, verbose)
+            errors += scan_dir(root, verbose)
         except OSError as e:
             errors += 1
             logging.error(f"Error scanning {root}: {e}")

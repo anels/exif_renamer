@@ -11,7 +11,7 @@ from PIL import Image
 
 import exif_renamer
 import organize
-from organize import cluster, folder_name, organize_dir, plan_moves, unique_target, walk_and_organize
+from organize import cluster, folder_name, organize_dir, plan_moves, walk_and_organize
 
 LAS_VEGAS = (36.1719, -115.1398)
 SEATTLE = (47.6062, -122.3321)
@@ -88,6 +88,11 @@ class TestFolderName(unittest.TestCase):
         t = datetime.datetime(2024, 6, 1, 10, 0)
         name = folder_name(self._seg(t), lambda lat, lon: "a/b:c")
         self.assertEqual(name, "2024-06-01 a_b_c")
+
+    def test_city_control_characters_sanitized(self):
+        t = datetime.datetime(2024, 6, 1, 10, 0)
+        name = folder_name(self._seg(t), lambda lat, lon: "a\tb")
+        self.assertEqual(name, "2024-06-01 a_b")
 
     def test_city_names_from_dataset_are_valid_on_windows(self):
         t = datetime.datetime(2024, 6, 1, 10, 0)
@@ -191,15 +196,6 @@ class TestVideos(unittest.TestCase):
             self.assertEqual((moves, skipped), ([], 1))
 
 
-class TestUniqueTarget(unittest.TestCase):
-    def test_suffix_when_exists(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            dest = os.path.join(tmp, "trip")
-            os.makedirs(dest)
-            open(os.path.join(dest, "x.jpg"), "w").close()
-            self.assertEqual(os.path.basename(unique_target(dest, "x.jpg")), "x-1.jpg")
-
-
 class TestWalkAndOrganize(unittest.TestCase):
     def test_only_renamed_folders_are_touched(self):
         with tempfile.TemporaryDirectory() as root:
@@ -225,8 +221,20 @@ class TestWalkAndOrganize(unittest.TestCase):
     def test_no_renamed_folders_message(self):
         with tempfile.TemporaryDirectory() as root:
             with self.assertLogs(level=logging.INFO) as logs:
-                walk_and_organize(root, 24.0, False, geolocator=fake_geolocator)
+                errors = walk_and_organize(root, 24.0, False, geolocator=fake_geolocator)
+            self.assertEqual(errors, 0)
             self.assertIn("No renamed/ folders", "\n".join(logs.output))
+
+    def test_uppercase_renamed_folder_is_organized(self):
+        if os.path.normcase("A") == "A":
+            self.skipTest("case-sensitive filesystem")
+        with tempfile.TemporaryDirectory() as root:
+            upper = os.path.join(root, "Renamed")
+            os.makedirs(upper)
+            make_photo(os.path.join(upper, "a1.jpg"), coords=LAS_VEGAS)
+            with self.assertLogs(level=logging.INFO):
+                walk_and_organize(root, 24.0, True, geolocator=fake_geolocator)
+            self.assertTrue(os.path.isdir(os.path.join(upper, "2024-06-01 Vegas")))
 
 
 class TestReadPhotoInfo(unittest.TestCase):
@@ -252,6 +260,27 @@ class TestReadPhotoInfo(unittest.TestCase):
             p = os.path.join(tmp, "y.jpg")
             open(p, "w").close()
             self.assertEqual(organize.read_photo_info(p), (None, None))
+
+    def test_zero_gps_is_not_a_position(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "x.jpg")
+            make_photo(p, coords=(0.0, 0.0))
+            self.assertIsNone(organize.read_photo_info(p)[1])
+
+    def test_subsecond_time_is_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "x.jpg")
+            make_photo(p, "2024:06:01 10:00:00.55")
+            self.assertEqual(organize.read_photo_info(p)[0], datetime.datetime(2024, 6, 1, 10, 0))
+
+    def test_bad_datetime_original_falls_back_to_datetime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "x.jpg")
+            exif = Image.Exif()
+            exif[0x8769] = {0x9003: "0000:00:00 00:00:00"}
+            exif[0x0132] = "2024:06:01 10:00:00"
+            Image.new("RGB", (8, 8)).save(p, "jpeg", exif=exif.tobytes())
+            self.assertEqual(organize.read_photo_info(p)[0], datetime.datetime(2024, 6, 1, 10, 0))
 
 
 class TestFailures(unittest.TestCase):
@@ -287,8 +316,10 @@ class TestFailures(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.dirs[1], "2024-06-01 Vegas", "x.jpg")))
 
     def test_failed_move_is_counted(self):
-        with mock.patch.object(organize.shutil, "move", side_effect=PermissionError("locked")):
-            self.assertEqual(organize_dir(self.dirs[0], 24, True, fake_geolocator), 1)
+        with mock.patch.object(organize.os, "replace", side_effect=PermissionError("locked")):
+            with mock.patch.object(organize.shutil, "move", side_effect=PermissionError("locked")):
+                self.assertEqual(organize_dir(self.dirs[0], 24, True, fake_geolocator), 1)
+        self.assertEqual(os.listdir(os.path.join(self.dirs[0], "2024-06-01 Vegas")), [])
 
     def test_unreadable_folder_does_not_abort_walk(self):
         real_listdir = os.listdir
@@ -333,6 +364,15 @@ class TestCli(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()):
                     with self.assertRaises(SystemExit) as exit_info:
                         run_main("-p", tmp, "--apply")
+            self.assertEqual(exit_info.exception.code, 2)
+            scan.assert_not_called()
+
+    def test_gap_hours_without_organize_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(exif_renamer, "scan_dir") as scan:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as exit_info:
+                        run_main("-p", tmp, "--gap-hours", "6")
             self.assertEqual(exit_info.exception.code, 2)
             scan.assert_not_called()
 

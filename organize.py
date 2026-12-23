@@ -12,7 +12,7 @@ import re
 import shutil
 import statistics
 
-from PIL import ExifTags, Image
+from PIL import Image
 
 IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".heic", ".cr2", ".png"})
 VIDEO_EXTENSIONS = frozenset({".mp4", ".mov"})
@@ -30,18 +30,23 @@ def read_photo_info(file_path):
         with Image.open(file_path) as img:
             exif = img.getexif()
             try:
-                exif_ifd = exif.get_ifd(ExifTags.IFD.Exif)
+                exif_ifd = exif.get_ifd(0x8769)  # Exif IFD; numeric keeps Pillow 9.3 working
             except Exception:
                 exif_ifd = {}
-            raw = exif_ifd.get(0x9003) or exif.get(0x0132)
-            if raw:
-                raw = str(raw).strip().strip("\x00")
-                dt = datetime.datetime.strptime(raw, "%Y:%m:%d %H:%M:%S")
+            # local import: exif_renamer imports organize at module level
+            from exif_renamer import parse_exif_datetime
+
+            # Try each source: a broken DateTimeOriginal must not mask DateTime.
+            for raw in (exif_ifd.get(0x9003), exif.get(0x0132)):
+                dt = parse_exif_datetime(raw)
+                if dt:
+                    break
             try:
-                gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
+                gps_ifd = exif.get_ifd(0x8825)  # GPSInfo
                 lat_dms, lat_ref = gps_ifd.get(2), gps_ifd.get(1)
                 lon_dms, lon_ref = gps_ifd.get(4), gps_ifd.get(3)
-                if lat_dms and lon_dms and lat_ref and lon_ref:
+                # All-zero DMS is the "no fix" placeholder, not a position.
+                if lat_dms and lon_dms and lat_ref and lon_ref and any(lat_dms) and any(lon_dms):
                     lat = _dms_to_deg(lat_dms) * (1 if str(lat_ref).upper().startswith("N") else -1)
                     lon = _dms_to_deg(lon_dms) * (1 if str(lon_ref).upper().startswith("E") else -1)
                     if abs(lat) <= 90 and abs(lon) <= 180:
@@ -89,7 +94,7 @@ def cluster(items, gap_hours):
 
 def _sanitize_folder(name):
     # Windows rejects these characters and drops trailing dots and spaces.
-    return re.sub(r'[<>:"/\\|?*]', "_", name).rstrip(". ")
+    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).rstrip(". ")
 
 
 def _central_position(coords):
@@ -145,14 +150,19 @@ def plan_moves(directory, gap_hours, geolocator):
     return moves, skipped
 
 
-def unique_target(dest_dir, name):
-    target = os.path.join(dest_dir, name)
+def _reserve_target(dest_dir, name):
+    """Reserve a free name in dest_dir atomically; a concurrent run cannot take it."""
     stem, ext = os.path.splitext(name)
     n = 0
-    while os.path.exists(target):
-        n += 1
-        target = os.path.join(dest_dir, f"{stem}-{n}{ext}")
-    return target
+    while True:
+        target = os.path.join(dest_dir, name if n == 0 else f"{stem}-{n}{ext}")
+        try:
+            fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            n += 1
+            continue
+        os.close(fd)
+        return target
 
 
 def organize_dir(directory, gap_hours, apply_moves, geolocator):
@@ -171,13 +181,22 @@ def organize_dir(directory, gap_hours, apply_moves, geolocator):
     for src, dest_dir in moves:
         if os.path.abspath(os.path.dirname(src)) == os.path.abspath(dest_dir):
             continue
+        target = None
         try:
             os.makedirs(dest_dir, exist_ok=True)
-            target = unique_target(dest_dir, os.path.basename(src))
-            shutil.move(src, target)
+            target = _reserve_target(dest_dir, os.path.basename(src))
+            try:
+                os.replace(src, target)  # atomic over the reservation
+            except OSError:
+                shutil.move(src, target)  # cross-device
         except OSError as e:
             logging.error(f"    Error moving {src}: {e}")
             errors += 1
+            if target:
+                try:
+                    os.unlink(target)  # drop the empty reservation
+                except OSError:
+                    pass
             continue
         # Log each move as it happens: the log is the record of the move.
         logging.info(f"    {os.path.basename(src)} => {os.path.basename(dest_dir)}/{os.path.basename(target)}")
@@ -191,16 +210,22 @@ def walk_and_organize(root, gap_hours, apply_moves, geolocator=None):
     if geolocator is None:
         geolocator = default_geolocator
     renamed_dirs = []
+    errors = 0
+
+    def _walk_error(error):
+        nonlocal errors
+        errors += 1
+        logging.error(f"Error walking {getattr(error, 'filename', '')}: {error}")
+
     # abspath: "renamed/" and "." have no usable basename.
-    for dirpath, _dirnames, _filenames in os.walk(os.path.abspath(root)):
-        if os.path.basename(dirpath) == "renamed":
+    for dirpath, _dirnames, _filenames in os.walk(os.path.abspath(root), onerror=_walk_error):
+        if os.path.normcase(os.path.basename(dirpath)) == os.path.normcase("renamed"):
             renamed_dirs.append(dirpath)
     if not renamed_dirs:
         logging.info(
             f"No renamed/ folders under {root}; run the renamer first, or point -p at a renamed folder."
         )
-        return 0
-    errors = 0
+        return errors
     for directory in renamed_dirs:
         logging.info(f"Organizing {directory}...")
         try:
