@@ -97,7 +97,7 @@ def get_image_exif_datetime(file_path, verbose):
         with Image.open(file_path) as img:
             exif = img.getexif()
             try:
-                exif_ifd = exif.get_ifd(0x8769)  # Exif IFD; numeric keeps Pillow 9.3 working
+                exif_ifd = exif.get_ifd(0x8769)  # Exif IFD
             except Exception:
                 exif_ifd = {}
             # Prefer DateTimeOriginal (the capture time); DateTime (0x0132) is

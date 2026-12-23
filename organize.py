@@ -30,7 +30,7 @@ def read_photo_info(file_path):
         with Image.open(file_path) as img:
             exif = img.getexif()
             try:
-                exif_ifd = exif.get_ifd(0x8769)  # Exif IFD; numeric keeps Pillow 9.3 working
+                exif_ifd = exif.get_ifd(0x8769)  # Exif IFD
             except Exception:
                 exif_ifd = {}
             # local import: exif_renamer imports organize at module level
