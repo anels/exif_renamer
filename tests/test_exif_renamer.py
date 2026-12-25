@@ -164,6 +164,21 @@ class TestScanDir(unittest.TestCase):
 
 
 class TestFallbacks(unittest.TestCase):
+    def test_error_reported_after_a_successful_rename_keeps_the_file(self):
+        real_replace = os.replace
+
+        def replace(src, dst):
+            real_replace(src, dst)
+            raise OSError("network name no longer available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "x.jpg")
+            Image.new("RGB", (8, 8)).save(path)
+            with mock.patch.object(exif_renamer.os, "replace", side_effect=replace):
+                self.assertEqual(exif_renamer.scan_dir(tmp, verbose=False), 0)
+            renamed = os.path.join(tmp, "renamed")
+            self.assertEqual([os.path.getsize(os.path.join(renamed, n)) > 0 for n in os.listdir(renamed)], [True])
+
     def test_bad_video_time_falls_back_to_earlier_file_time(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "v.mp4")
@@ -265,6 +280,23 @@ class TestFallbacks(unittest.TestCase):
             dt = exif_renamer.get_video_creation_time("x.mp4")
         expected = datetime.datetime(2024, 6, 1, 12, tzinfo=datetime.timezone.utc).astimezone()
         self.assertEqual(dt, expected)
+
+    def test_video_location_tags(self):
+        cases = (
+            ({"location": "+48.8584+002.2945/"}, (48.8584, 2.2945)),
+            ({"location-eng": "-33.8688+151.2093/"}, (-33.8688, 151.2093)),
+            ({"com.apple.quicktime.location.ISO6709": "+36.1126-115.1767+610.000/"}, (36.1126, -115.1767)),
+            ({"location": "+36.1126-115.1767+610.000CRSWGS_84/"}, (36.1126, -115.1767)),
+            ({"location": "+0000.0000+00000.0000/"}, None),  # degrees and minutes: not supported
+            ({"location": "+00.0000+000.0000/"}, None),
+            ({"location": "+95.0000+002.0000/"}, None),
+            ({"location": "Paris"}, None),
+            ({}, None),
+        )
+        for tags, expected in cases:
+            with self.subTest(tags=tags):
+                with mock.patch.object(exif_renamer.ffmpeg, "probe", return_value={"format": {"tags": tags}}):
+                    self.assertEqual(exif_renamer.get_video_info("x.mp4"), (None, expected))
 
     def test_pre_1970_file_time_does_not_raise(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -375,11 +407,8 @@ class TestFallbacks(unittest.TestCase):
             with mock.patch.object(
                 exif_renamer.os, "replace", side_effect=PermissionError("locked")
             ):
-                with mock.patch.object(
-                    exif_renamer.shutil, "move", side_effect=PermissionError("locked")
-                ):
-                    with self.assertLogs(level="ERROR"):
-                        errors = exif_renamer.scan_dir(tmp, verbose=False)
+                with self.assertLogs(level="ERROR"):
+                    errors = exif_renamer.scan_dir(tmp, verbose=False)
             self.assertEqual(errors, 1)
             self.assertEqual(os.listdir(os.path.join(tmp, "renamed")), [])
 

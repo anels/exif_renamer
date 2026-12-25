@@ -3,7 +3,6 @@ import datetime
 import logging
 import os
 import re
-import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -20,6 +19,9 @@ ALL_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
 
 DATE_FORMAT = "%Y-%m-%d %H.%M.%S"
 _EPOCH_FLOOR = datetime.datetime(1970, 1, 2, tzinfo=datetime.timezone.utc)
+# ISO 6709 in decimal degrees, optionally with altitude and CRS: "+36.1126-115.1767+610.000/".
+_ISO6709 = re.compile(r"([+-]\d{2}(?:\.\d+)?)([+-]\d{3}(?:\.\d+)?)(?:[+-]\d+(?:\.\d+)?)?(?:CRS[^/]*)?/?")
+_LOCATION_TAGS = ("com.apple.quicktime.location.ISO6709", "location", "location-eng")
 
 
 def _text(value):
@@ -69,14 +71,35 @@ def _parse_creation_time(dt_str):
         return None
 
 
-def get_video_creation_time(file_path):
-    try:
-        probe = ffmpeg.probe(file_path)
-    except Exception:
+def _parse_location(text):
+    """Return (lat, lon) from an ISO 6709 string; None when absent or not a position."""
+    match = _ISO6709.fullmatch(str(text).strip())
+    if not match:
         return None
+    lat, lon = float(match.group(1)), float(match.group(2))
+    if abs(lat) > 90 or abs(lon) > 180 or (lat == 0 and lon == 0):
+        return None
+    return lat, lon
+
+
+def get_video_info(file_path):
+    """Return (creation_datetime or None, (lat, lon) or None) from a single probe; raise if ffprobe fails."""
+    probe = ffmpeg.probe(file_path)
     tag_sources = [stream.get("tags") or {} for stream in probe.get("streams", [])]
     # Some containers put creation_time only on the format.
     tag_sources.append((probe.get("format") or {}).get("tags") or {})
+    locations = (_parse_location(tags.get(key, "")) for key in _LOCATION_TAGS for tags in tag_sources)
+    return _first_creation_time(tag_sources, file_path), next(filter(None, locations), None)
+
+
+def get_video_creation_time(file_path):
+    try:
+        return get_video_info(file_path)[0]
+    except Exception:
+        return None
+
+
+def _first_creation_time(tag_sources, file_path):
     for tags in tag_sources:
         dt_str = tags.get("creation_time")
         if not dt_str:
@@ -258,17 +281,10 @@ def scan_dir(directory, verbose):
             continue
         next_suffix[key] = dup_count + 1
         try:
-            try:
-                os.replace(source_path, dst)  # atomic over the reservation
-            except OSError:
-                shutil.move(source_path, dst)  # cross-device
+            organize.move_reserved(source_path, dst)
         except OSError as e:
             logging.error(f"    Error renaming {file} to {os.path.basename(dst)}: {e}")
             errors += 1
-            try:
-                os.unlink(dst)  # drop the empty reservation
-            except OSError:
-                pass
             continue
         # Log each move as it happens: the log is the only record of the
         # original names if the run is interrupted.
@@ -301,19 +317,26 @@ def main():
     parser.add_argument("-p", "--path", required=True, help="Directory path to scan for files.")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Also warn about files without a capture time.")
-    parser.add_argument("--organize", action="store_true",
-                        help="Skip renaming and organize the renamed/ results into trip folders (dry run by default).")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--organize", action="store_true",
+                      help="Skip renaming and organize the renamed/ results into month and trip folders "
+                           "(dry run by default).")
+    mode.add_argument("--reorganize", action="store_true",
+                      help="Like --organize, but also regroup files that earlier runs organized, "
+                           "according to the organize_*.log files.")
     parser.add_argument("--apply", action="store_true",
-                        help="With --organize: actually move files; without it only the plan is printed.")
+                        help="With --organize or --reorganize: actually move files; "
+                             "without it only the plan is printed.")
     parser.add_argument("--gap-hours", type=_gap_hours, default=None,
-                        help="Max hours between photos in the same trip (default 24; requires --organize).")
+                        help="Max hours without photos inside one trip (default 72, or 24 when the home "
+                             "or location is unknown; requires --organize or --reorganize).")
     args = parser.parse_args()
-    if args.apply and not args.organize:
+    organizing = args.organize or args.reorganize
+    if args.apply and not organizing:
         # Without this, "--apply" alone would run the rename instead.
-        parser.error("--apply requires --organize")
-    if args.gap_hours is not None and not args.organize:
-        parser.error("--gap-hours requires --organize")
-    gap_hours = 24.0 if args.gap_hours is None else args.gap_hours
+        parser.error("--apply requires --organize or --reorganize")
+    if args.gap_hours is not None and not organizing:
+        parser.error("--gap-hours requires --organize or --reorganize")
 
     path = args.path
     verbose = args.verbose
@@ -323,7 +346,7 @@ def main():
         sys.exit(1)
 
     current_ts = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
-    log_file_name = f"organize_{current_ts}.log" if args.organize else f"rename_{current_ts}.log"
+    log_file_name = f"organize_{current_ts}.log" if organizing else f"rename_{current_ts}.log"
 
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -334,7 +357,8 @@ def main():
     log_file_path = None
     # The script directory first (documented), then cwd: a read-only install
     # must not crash the tool before it does any work.
-    for log_dir in (os.path.dirname(__file__) or ".", os.getcwd()):
+    log_dirs = (os.path.dirname(__file__) or ".", os.getcwd())
+    for log_dir in log_dirs:
         candidate = os.path.join(log_dir, log_file_name)
         try:
             handler = logging.FileHandler(candidate, encoding="utf-8")
@@ -358,8 +382,12 @@ def main():
 
     register_heif_opener()
 
-    if args.organize:
-        if organize.walk_and_organize(path, gap_hours, args.apply):
+    if organizing:
+        logged = None
+        if args.reorganize:
+            logged = organize.logged_files(log_dirs)
+            logging.info(f"The logs record {sum(map(len, logged.values()))} organized files.")
+        if organize.walk_and_organize(path, args.gap_hours, args.apply, logged=logged):
             sys.exit(1)
         return
 
