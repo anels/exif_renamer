@@ -5,6 +5,7 @@ import io
 import itertools
 import logging
 import os
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -68,9 +69,13 @@ def monthly(coords, months, year=2023, day=15):
     return [(datetime.datetime(year + m // 12, m % 12 + 1, day, 12), coords) for m in range(months)]
 
 
-def make_photo(path, dt="2024:06:01 10:00:00", coords=None):
+def make_photo(path, dt="2024:06:01 10:00:00", coords=None, camera=None, changed=None, fmt="jpeg"):
     exif = Image.Exif()
     exif[0x8769] = {0x9003: dt}  # Exif IFD: DateTimeOriginal
+    if camera:
+        exif[0x010F], exif[0x0110] = camera  # Make, Model
+    if changed:
+        exif[0x0132] = changed  # DateTime
     if coords:
         lat, lon = coords
 
@@ -86,7 +91,16 @@ def make_photo(path, dt="2024:06:01 10:00:00", coords=None):
             4: dms(lon),
         }
     img = Image.new("RGB", (8, 8), color=(120, 120, 120))
-    img.save(path, "jpeg", exif=exif.tobytes())
+    img.save(path, fmt, exif=exif.tobytes())
+
+
+def make_video(path):
+    """A real video taken in PARIS at 2024-06-01 12:00:00 UTC."""
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=16x16:d=0.1",
+         "-metadata", "creation_time=2024-06-01T12:00:00Z", "-metadata", "location=+48.8584+002.2945/", path],
+        check=True, stdin=subprocess.DEVNULL,
+    )
 
 
 def run_main(*argv):
@@ -162,6 +176,14 @@ class TestFolderName(unittest.TestCase):
                 folder_name([(f"/p{i}", t, c) for i, c in enumerate(coords)], geolocator)
                 geolocator.assert_called_once()
                 self.assertIn(geolocator.call_args[0], allowed)
+
+    def test_city_lookup_uses_the_photo_nearest_to_the_median(self):
+        t = datetime.datetime(2024, 6, 1, 10, 0)
+        geolocator = mock.Mock(return_value=("City", "", ""))
+        # (40, 130) is the nearest to the mean.
+        coords = ((10.0, 100.0), (11.0, 101.0), (12.0, 102.0), (40.0, 130.0), (80.0, 170.0))
+        folder_name([("/p", t, c) for c in coords], geolocator)
+        geolocator.assert_called_once_with(12.0, 102.0)
 
 
 class TestHomes(unittest.TestCase):
@@ -289,6 +311,12 @@ class TestPlanByHome(unittest.TestCase):
         self.assertEqual(len(self._plan(*items)), 1)
         self.assertEqual(len(self._plan(*items, gap_hours=24)), 2)
 
+    def test_files_without_any_location_split_after_24_hours_or_gap_hours(self):
+        t = datetime.datetime(2024, 6, 1, 10)
+        items = (("a", t, None), ("b", t + datetime.timedelta(hours=24, minutes=1), None))
+        self.assertEqual(self._plan(*items), {"2024-06-01": ["a"], "2024-06-02": ["b"]})
+        self.assertEqual(self._plan(*items, gap_hours=48), {"2024-06-01 to 06-02": ["a", "b"]})
+
 
 class TestTripName(unittest.TestCase):
     homes = Homes(monthly(PARIS, 24))
@@ -331,6 +359,13 @@ class TestTripName(unittest.TestCase):
                        if lon > 100 else ("Paris", "Ile-de-France", "FR")),
             "2024-06-01 to 06-03 Japan",
         )
+
+    def test_trip_through_the_home_region_and_another_names_both(self):
+        def geolocator(lat, lon):
+            return ("Provins", "Ile-de-France", "FR") if (lat, lon) == CHARTRES else nearest_place(lat, lon)
+
+        name = self._name((0, CHARTRES, 1), (2, KYOTO, 3), geolocator=geolocator)
+        self.assertEqual(name, "2024-06-01 to 06-03 Kyoto, Ile-de-France")
 
     def test_place_without_region_uses_its_name(self):
         def no_region(lat, lon):
@@ -419,6 +454,13 @@ class TestVideos(unittest.TestCase):
             probe.assert_called_once()
             self.assertEqual(items[0][2], LAS_VEGAS)
 
+    def test_real_video(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "v.mov")
+            make_video(path)
+            taken = datetime.datetime(2024, 6, 1, 12, tzinfo=datetime.timezone.utc).astimezone().replace(tzinfo=None)
+            self.assertEqual(organize.read_video_info(path), (taken, PARIS))
+
     def test_video_without_time_is_skipped(self):
         with tempfile.TemporaryDirectory() as tmp:
             open(os.path.join(tmp, "v.mp4"), "w").close()
@@ -458,6 +500,12 @@ class TestVideos(unittest.TestCase):
             open(os.path.join(tmp, "notes.txt"), "w").close()
             moves, skipped = plan_moves(tmp, 24.0, fake_geolocator)
             self.assertEqual((moves, skipped), ([], 1))
+
+    def test_uppercase_extension_is_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            make_photo(os.path.join(tmp, "A.JPG"))
+            items, skipped = organize.read_items(tmp)
+            self.assertEqual((len(items), skipped), (1, 0))
 
 
 class TestWalkAndOrganize(unittest.TestCase):
@@ -689,6 +737,8 @@ class TestReorganize(unittest.TestCase):
         with open(os.path.join(self.logs, "organize_20240102000000.log"), "w", encoding="utf-8") as log:
             log.write("2024-01-02 00:00:00 [INFO]     [dry-run] renamed-folder.jpg => 2023-06-16 Birthday/\n")
             log.write("2024-01-02 00:00:00 [INFO]     [dry-run] x => 2023-06-16 Birthday/renamed-folder.jpg\n")
+        with open(os.path.join(self.logs, "backup.log"), "w", encoding="utf-8") as log:  # not one of ours
+            log.write("2024-01-02 00:00:00 [INFO]     x => 2023-06-16 Birthday/renamed-folder.jpg\n")
         self.assertIn("Kept 2023-06-15 Paris", self._run("--reorganize", "--apply"))
         files = self._files()
         self.assertIn("2023-06-15 Paris/added-by-hand.jpg", files)
@@ -756,6 +806,20 @@ class TestReadPhotoInfo(unittest.TestCase):
             p = os.path.join(tmp, "x.jpg")
             make_photo(p, coords=(0.0, 0.0))
             self.assertIsNone(organize.read_photo_info(p)[1])
+
+    def test_impossible_gps_is_not_a_position(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "x.jpg")
+            for coords in ((95.0, 10.0), (10.0, 190.0)):
+                with self.subTest(coords=coords):
+                    make_photo(p, coords=coords)
+                    self.assertIsNone(organize.read_photo_info(p)[1])
+
+    def test_capture_time_wins_over_change_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "x.jpg")
+            make_photo(p, "2024:06:01 10:00:00", changed="2025:01:01 00:00:00")
+            self.assertEqual(organize.read_photo_info(p)[0], datetime.datetime(2024, 6, 1, 10, 0))
 
     def test_subsecond_time_is_read(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -914,6 +978,12 @@ class TestMoveReserved(unittest.TestCase):
         self._move_with_failing_delete(delete_first=False)
         self._assert_files(b"photo", None)
 
+    def test_copy_of_a_read_only_file_is_dropped_too(self):
+        os.chmod(self.src, 0o444)
+        self.addCleanup(os.chmod, self.src, 0o666)  # Windows cannot delete it otherwise
+        self._move_with_failing_delete(delete_first=False)
+        self._assert_files(b"photo", None)
+
     def test_source_deleted_but_reported_as_failed_keeps_the_copy(self):
         self._move_with_failing_delete(delete_first=True)
         self._assert_files(None, b"photo")
@@ -955,6 +1025,25 @@ class TestFailures(unittest.TestCase):
         with mock.patch.object(organize.os, "replace", side_effect=PermissionError("locked")):
             self.assertEqual(organize_dir(self.dirs[0], 24, True, fake_geolocator), 1)
         self.assertEqual(os.listdir(os.path.join(self.dirs[0], "2024-06-01 Vegas")), [])
+
+    def test_other_files_are_moved_after_one_fails(self):
+        make_photo(os.path.join(self.dirs[0], "a.jpg"), coords=LAS_VEGAS)
+        real_replace = os.replace
+
+        def replace(src, dst):
+            if os.path.basename(src) == "a.jpg":
+                raise PermissionError("locked")
+            real_replace(src, dst)
+
+        with mock.patch.object(organize.os, "replace", side_effect=replace), mock.patch("time.sleep"):
+            self.assertEqual(organize_dir(self.dirs[0], 24, True, fake_geolocator), 1)
+        self.assertEqual(sorted(os.listdir(self.dirs[0])), ["2024-06-01 Vegas", "a.jpg"])
+        self.assertEqual(os.listdir(os.path.join(self.dirs[0], "2024-06-01 Vegas")), ["x.jpg"])
+
+    def test_folder_that_cannot_be_organized_does_not_stop_the_others(self):
+        with mock.patch.object(organize, "organize_dir", side_effect=[OSError("connection lost"), 0]) as organized:
+            self.assertEqual(walk_and_organize(self.root, 24, True, fake_geolocator), 1)
+        self.assertCountEqual([call.args[0] for call in organized.call_args_list], self.dirs)
 
     def test_error_reported_after_a_successful_move_keeps_the_file(self):
         # A dropped network reply: the file has moved, but the call fails.
@@ -1141,6 +1230,12 @@ class TestCli(unittest.TestCase):
             self.assertEqual(exit_info.exception.code, 2)
             scan.assert_not_called()
 
+    def test_zero_gap_hours_is_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(organize, "walk_and_organize", return_value=0) as walk:
+                run_main("-p", tmp, "--organize", "--gap-hours", "0")
+            walk.assert_called_once_with(tmp, 0.0, False, logged=None)
+
     def test_invalid_gap_hours_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             for value in ("nan", "inf", "1e12", "-1", "abc"):
@@ -1158,6 +1253,9 @@ class TestDefaultGeolocator(unittest.TestCase):
             self.assertEqual(organize.default_geolocator(*LAS_VEGAS), ("Las Vegas", "Nevada", "US"))
         # The library default (mode=2) starts a process pool on every lookup.
         fake.search.assert_called_once_with(LAS_VEGAS, mode=1, verbose=False)
+
+    def test_real_lookup(self):
+        self.assertEqual(organize.default_geolocator(*PARIS)[1:], ("Ile-de-France", "FR"))
 
 
 if __name__ == "__main__":

@@ -175,7 +175,8 @@ def sanitize_filename(new_name):
     new_name = new_name.replace("Canon_Canon_", "Canon_")
     new_name = new_name.replace("OnePlus_ONEPLUS_", "OnePlus_")
     new_name = new_name.replace("OLYMPUS_CORPORATION_", "OLYMPUS_")
-    new_name = new_name.replace("CASIO_COMPUTER_CO.,LTD__", "CASIO_")
+    new_name = new_name.replace("CASIO_COMPUTER_CO.,LTD_", "CASIO_")
+    new_name = new_name.replace("CASIO_COMPUTER_CO.,LTD._", "CASIO_")
     new_name = new_name.replace("PENTAX_Corporation_PENTAX_", "PENTAX_")
     new_name = new_name.replace("NIKON_CORPORATION_NIKON_", "NIKON_")
     return new_name
