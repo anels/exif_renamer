@@ -5,7 +5,6 @@ description = "Rename images/videos by EXIF or metadata creation time"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
-    "ffmpeg-python>=0.2.0",
     "pillow>=13.0.0",
     "pillow-heif>=1.9.0",
     "tqdm>=4.65",

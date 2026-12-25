@@ -16,7 +16,7 @@ from PIL import Image
 import exif_renamer
 import organize
 from exif_renamer import _parse_creation_time, parse_exif_datetime, sanitize_filename
-from tests.test_organize import make_photo, make_video
+from tests.test_organize import make_photo, make_video, unreadable
 
 
 class TestParseCreationTime(unittest.TestCase):
@@ -255,6 +255,41 @@ class TestScanDir(unittest.TestCase):
 
 
 class TestFallbacks(unittest.TestCase):
+    def test_files_that_cannot_be_read_stay_in_place(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("a.jpg", "b.jpg"):
+                make_photo(os.path.join(tmp, name))
+            open(os.path.join(tmp, "v.mp4"), "w").close()
+            no_ffprobe = mock.patch.object(
+                exif_renamer, "_probe", side_effect=FileNotFoundError(2, "file not found")
+            )
+            with unreadable("a.jpg"), no_ffprobe, self.assertLogs(level="ERROR") as logs:
+                self.assertEqual(exif_renamer.scan_dir(tmp, verbose=False), 2)
+            self.assertIn("cannot run ffprobe", "\n".join(logs.output))
+            self.assertEqual(sorted(os.listdir(tmp)), ["a.jpg", "renamed", "v.mp4"])
+            self.assertEqual(os.listdir(os.path.join(tmp, "renamed")), ["2024-06-01 10.00.00.jpg"])
+
+    def test_listed_file_that_cannot_be_reached_is_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(os, "listdir", return_value=["gone.jpg"]):
+            with self.assertLogs(level="ERROR") as logs:
+                self.assertEqual(exif_renamer.scan_dir(tmp, verbose=False), 1)
+        self.assertIn("gone.jpg", logs.output[0])
+
+    def test_damaged_files_get_their_file_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("bad.jpg", "bad.mp4"):
+                path = os.path.join(tmp, name)
+                with open(path, "wb") as f:
+                    f.write(bytes(44))  # ffprobe takes a TIFF header for a picture
+                os.utime(path, (200000, 200000))
+            with self.assertRaises(subprocess.CalledProcessError):
+                exif_renamer._probe(os.path.join(tmp, "bad.mp4"))
+            self.assertEqual(exif_renamer.scan_dir(tmp, verbose=False), 0)
+            expected = datetime.datetime.fromtimestamp(200000).strftime("%Y-%m-%d %H.%M.%S")
+            self.assertEqual(
+                sorted(os.listdir(os.path.join(tmp, "renamed"))), [f"{expected}.jpg", f"{expected}.mp4"]
+            )
+
     def test_error_reported_after_a_successful_rename_keeps_the_file(self):
         real_replace = os.replace
 
@@ -276,7 +311,7 @@ class TestFallbacks(unittest.TestCase):
             open(path, "w").close()
             os.utime(path, (2000, 2000))
             streams = [{"tags": {"creation_time": "0000-00-00T00:00:00Z"}}]
-            with mock.patch.object(exif_renamer.ffmpeg, "probe", return_value={"streams": streams}):
+            with mock.patch.object(exif_renamer, "_probe", return_value={"streams": streams}):
                 exif_renamer.scan_dir(tmp, verbose=False)
             expected = datetime.datetime.fromtimestamp(2000).strftime("%Y-%m-%d %H.%M.%S") + ".mp4"
             self.assertEqual(os.listdir(os.path.join(tmp, "renamed")), [expected])
@@ -285,7 +320,7 @@ class TestFallbacks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             open(os.path.join(tmp, "v.mp4"), "w").close()
             streams = [{"tags": {"creation_time": "2024-06-01T12:00:00Z"}}]
-            with mock.patch.object(exif_renamer.ffmpeg, "probe", return_value={"streams": streams}):
+            with mock.patch.object(exif_renamer, "_probe", return_value={"streams": streams}):
                 exif_renamer.scan_dir(tmp, verbose=False)
             expected = datetime.datetime(
                 2024, 6, 1, 12, tzinfo=datetime.timezone.utc
@@ -297,8 +332,8 @@ class TestFallbacks(unittest.TestCase):
         for bad in ("0000-00-00T00:00:00Z", "1970-01-01T00:00:00Z"):
             streams = [{"tags": {"creation_time": bad}}, {"tags": {"creation_time": "2024-06-01T12:00:00Z"}}]
             with self.subTest(bad=bad):
-                with mock.patch.object(exif_renamer.ffmpeg, "probe", return_value={"streams": streams}):
-                    self.assertEqual(exif_renamer.get_video_creation_time("x.mp4"), expected)
+                with mock.patch.object(exif_renamer, "_probe", return_value={"streams": streams}):
+                    self.assertEqual(exif_renamer.get_video_info("x.mp4")[0], expected)
 
     def test_capture_time_wins_over_change_time(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -341,7 +376,7 @@ class TestFallbacks(unittest.TestCase):
                     self._main(tmp)
             self.assertEqual(exit_info.exception.code, 1)
 
-    def test_log_file_falls_back_to_cwd(self):
+    def test_log_file_falls_back_to_script_folder_then_cwd(self):
         with tempfile.TemporaryDirectory() as tmp:
             real_handler = logging.FileHandler
             calls = []
@@ -352,7 +387,11 @@ class TestFallbacks(unittest.TestCase):
                     raise PermissionError("denied")
                 return real_handler(path, **kwargs)
 
-            with mock.patch.object(exif_renamer.logging, "FileHandler", handler):
+            # A file has the name of the log folder, so that folder cannot be created.
+            log_dir = os.path.join(tmp, "blocked")
+            open(log_dir, "w").close()
+            with mock.patch.object(exif_renamer.logging, "FileHandler", handler), \
+                    mock.patch.object(exif_renamer, "LOG_DIR", log_dir):
                 with mock.patch.object(exif_renamer.os, "getcwd", return_value=tmp):
                     with mock.patch.object(exif_renamer.logging, "basicConfig") as basic_config:
                         with mock.patch.object(exif_renamer, "scan_dir", return_value=0):
@@ -364,7 +403,9 @@ class TestFallbacks(unittest.TestCase):
             # Without root handlers, logging.info() calls basicConfig() again.
             handlers = basic_config.call_args_list[0].kwargs["handlers"]
             try:
-                self.assertTrue(calls[1].startswith(tmp))
+                self.assertEqual(
+                    [os.path.dirname(path) for path in calls], [os.path.dirname(exif_renamer.__file__), tmp]
+                )
                 self.assertIsInstance(handlers[0], real_handler)
                 self.assertIsInstance(handlers[-1], logging.StreamHandler)
             finally:
@@ -372,8 +413,8 @@ class TestFallbacks(unittest.TestCase):
 
     def test_format_level_creation_time_is_used(self):
         probe = {"streams": [{}], "format": {"tags": {"creation_time": "2024-06-01T12:00:00Z"}}}
-        with mock.patch.object(exif_renamer.ffmpeg, "probe", return_value=probe):
-            dt = exif_renamer.get_video_creation_time("x.mp4")
+        with mock.patch.object(exif_renamer, "_probe", return_value=probe):
+            dt = exif_renamer.get_video_info("x.mp4")[0]
         expected = datetime.datetime(2024, 6, 1, 12, tzinfo=datetime.timezone.utc).astimezone()
         self.assertEqual(dt, expected)
 
@@ -395,7 +436,7 @@ class TestFallbacks(unittest.TestCase):
         )
         for tags, expected in cases:
             with self.subTest(tags=tags):
-                with mock.patch.object(exif_renamer.ffmpeg, "probe", return_value={"format": {"tags": tags}}):
+                with mock.patch.object(exif_renamer, "_probe", return_value={"format": {"tags": tags}}):
                     self.assertEqual(exif_renamer.get_video_info("x.mp4"), (None, expected))
 
     def test_pre_1970_file_time_does_not_raise(self):
@@ -424,7 +465,7 @@ class TestFallbacks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(out):
             with mock.patch.object(
                 exif_renamer.logging, "FileHandler", side_effect=PermissionError("denied")
-            ):
+            ), mock.patch.object(exif_renamer, "LOG_DIR", tmp):
                 with mock.patch.object(exif_renamer, "scan_dir", return_value=0):
                     with mock.patch.object(exif_renamer, "register_heif_opener"):
                         with mock.patch.object(
@@ -436,7 +477,8 @@ class TestFallbacks(unittest.TestCase):
     def _main(self, tmp, argv=()):
         """Run main() with logging and the HEIF opener stubbed; return the basicConfig mock."""
         with mock.patch.object(exif_renamer, "register_heif_opener"):
-            with mock.patch.object(exif_renamer.logging, "FileHandler"):
+            with mock.patch.object(exif_renamer.logging, "FileHandler"), \
+                    mock.patch.object(exif_renamer, "LOG_DIR", tmp):
                 with mock.patch.object(exif_renamer.logging, "basicConfig") as basic_config:
                     with mock.patch.object(
                         exif_renamer.sys, "argv", ["exif-renamer", "-p", tmp, *argv]
@@ -543,11 +585,11 @@ class TestRealRun(unittest.TestCase):
         """Run the script as a user does, with nothing mocked."""
         pillow_heif.register_heif_opener()
         with tempfile.TemporaryDirectory() as tmp:
-            app, cwd, library = (os.path.join(tmp, name) for name in ("app", "cwd", "library"))
+            app, cwd, home, library = (os.path.join(tmp, name) for name in ("app", "cwd", "home", "library"))
             for folder in (app, cwd, os.path.join(library, "empty"), os.path.join(library, "sub")):
                 os.makedirs(folder)
             for module in (exif_renamer, organize):
-                shutil.copy(module.__file__, app)  # its log goes to the folder of the script
+                shutil.copy(module.__file__, app)
             make_photo(os.path.join(library, "a.JPG"), camera=("Canon", "Canon EOS R5"))
             make_photo(os.path.join(library, "sub", "b.heic"), "2024:06:01 11:00:00", fmt="HEIF")
             make_photo(os.path.join(library, "sub", "c.cr2"), "2024:06:01 12:00:00", fmt="TIFF")
@@ -555,7 +597,8 @@ class TestRealRun(unittest.TestCase):
 
             result = subprocess.run(
                 [sys.executable, os.path.join(app, "exif_renamer.py"), "-p", library], cwd=cwd,
-                env={**os.environ, "TZ": "ABC-3"},  # 3 hours ahead of UTC on every machine
+                # 3 hours ahead of UTC on every machine; Windows finds the home folder in USERPROFILE
+                env={**os.environ, "TZ": "ABC-3", "HOME": home, "USERPROFILE": home},
                 capture_output=True, text=True, encoding="utf-8",
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -572,10 +615,12 @@ class TestRealRun(unittest.TestCase):
             })
 
             self.assertEqual(os.listdir(cwd), [])
-            logs = [name for name in os.listdir(app) if name.endswith(".log")]
+            self.assertEqual([name for name in os.listdir(app) if name.endswith(".log")], [])
+            log_dir = os.path.join(home, ".exif_renamer")
+            logs = os.listdir(log_dir)
             self.assertEqual(len(logs), 1)
             self.assertRegex(logs[0], r"^rename_\d{14}\.log$")
-            with open(os.path.join(app, logs[0]), encoding="utf-8") as f:
+            with open(os.path.join(log_dir, logs[0]), encoding="utf-8") as f:
                 log = f.read()
             for old, new in moves.items():
                 self.assertIn(f"{os.path.join(library, old)} => {new}\n", log)

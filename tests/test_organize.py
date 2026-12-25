@@ -6,7 +6,9 @@ import itertools
 import logging
 import os
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -105,7 +107,8 @@ def make_video(path):
 
 def run_main(*argv):
     with mock.patch.object(exif_renamer.logging, "basicConfig"):
-        with mock.patch.object(exif_renamer.logging, "FileHandler"):
+        with mock.patch.object(exif_renamer.logging, "FileHandler"), \
+                mock.patch.object(exif_renamer, "LOG_DIR", tempfile.gettempdir()):
             with mock.patch.object(exif_renamer.sys, "argv", ["exif-renamer", *argv]):
                 exif_renamer.main()
 
@@ -449,7 +452,7 @@ class TestVideos(unittest.TestCase):
             open(os.path.join(tmp, "v.mov"), "w").close()
             tags = {"creation_time": "2024-06-01T12:00:00Z",
                     "com.apple.quicktime.location.ISO6709": "+36.1719-115.1398+610.000/"}
-            with mock.patch.object(exif_renamer.ffmpeg, "probe", return_value={"format": {"tags": tags}}) as probe:
+            with mock.patch.object(exif_renamer, "_probe", return_value={"format": {"tags": tags}}) as probe:
                 items, _skipped = organize.read_items(tmp)
             probe.assert_called_once()
             self.assertEqual(items[0][2], LAS_VEGAS)
@@ -478,22 +481,60 @@ class TestVideos(unittest.TestCase):
                     raise OSError(22, "unexpected network error")
                 return super().read(min(size, 5) if size > 0 else size)
 
-        with mock.patch.object(exif_renamer.ffmpeg, "probe", side_effect=results), \
+        with mock.patch.object(exif_renamer, "_probe", side_effect=results), \
                 mock.patch.object(organize, "open", return_value=File(bytes(10)), create=True):
             return organize.read_video_info("v.mp4")
 
     def test_video_that_fails_to_probe_is_read_to_the_end(self):
-        failed = exif_renamer.ffmpeg.Error("ffprobe", b"", b"moov atom not found")
+        failed = subprocess.CalledProcessError(1, "ffprobe", b"", b"moov atom not found")
         found = {"format": {"tags": {"creation_time": "2024-06-01T12:00:00Z"}}}
         with self.assertRaisesRegex(OSError, "network error"):
             self._probe(failed, failed)
         with self.assertLogs(level="WARNING"):
             self.assertEqual(self._probe(failed, failed, readable=99), (None, None))
         self.assertIsNotNone(self._probe(failed, found, readable=99)[0])
+        with self.assertRaisesRegex(OSError, "cannot run ffprobe: no answer.*v.mp4"):
+            self._probe(failed, TimeoutError(errno.ETIMEDOUT, "no answer"), readable=99)
 
     def test_missing_ffprobe_is_an_error(self):
         with self.assertRaisesRegex(OSError, "ffprobe"):
             self._probe(FileNotFoundError(2, "The system cannot find the file specified"))
+
+    def test_ffprobe_that_does_not_answer_is_an_error(self):
+        stuck = subprocess.TimeoutExpired("ffprobe", 120)
+        with mock.patch("subprocess.run", side_effect=stuck) as run:
+            with self.assertRaisesRegex(OSError, "cannot run ffprobe: no answer in .*v.mp4"):
+                organize.read_video_info("v.mp4")
+        run.assert_called_once()  # a second try would only wait again
+        self.assertGreater(run.call_args.kwargs["timeout"], 0)
+
+    def test_timeout_does_not_wait_for_the_program_behind_a_launcher(self):
+        # Some scoop shims leave the real ffprobe running, with the output of the shim, when they are killed.
+        launcher = "import subprocess, sys; subprocess.run([sys.executable, '-c', 'import time; time.sleep(12)'])"
+        real_run = subprocess.run
+
+        def run(_command, **kwargs):
+            return real_run([sys.executable, "-c", launcher], **kwargs)
+
+        start = time.monotonic()
+        with mock.patch("subprocess.run", run), mock.patch.object(exif_renamer, "PROBE_TIMEOUT", 2):
+            with self.assertRaisesRegex(OSError, "no answer in 2 seconds"):
+                organize.read_video_info("v.mp4")
+        self.assertLess(time.monotonic() - start, 9)
+
+    def test_ffprobe_output_that_could_not_be_written_is_an_error(self):
+        # On a full disk ffprobe writes nothing and still exits with 0.
+        with mock.patch("subprocess.run"), self.assertRaisesRegex(OSError, "incomplete.*v.mp4"):
+            organize.read_video_info("v.mp4")
+
+    def test_ffprobe_that_always_fails_is_an_error(self):
+        # A scoop shim whose program is gone starts, but fails even for "-version".
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "v.mp4")
+            open(path, "w").close()
+            with mock.patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, "ffprobe")):
+                with self.assertRaisesRegex(OSError, "cannot run ffprobe"):
+                    organize.read_video_info(path)
 
     def test_unknown_extension_is_skipped(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -671,7 +712,7 @@ class TestReorganize(unittest.TestCase):
         return found
 
     def _run(self, *options, code=0):
-        """Run main() with its log files in self.logs; return what it logged."""
+        """Run main() with old logs in the script folder, self.logs; return what it logged."""
         self.runs += 1
         stamp = datetime.datetime(2024, 2, 1, 0, 0, self.runs)
         clock = mock.Mock(wraps=datetime.datetime)
@@ -687,7 +728,8 @@ class TestReorganize(unittest.TestCase):
         root = logging.getLogger()
         before = root.handlers[:]
         try:
-            with mock.patch.object(exif_renamer, "__file__", os.path.join(self.logs, "exif_renamer.py")), \
+            with mock.patch.object(exif_renamer, "LOG_DIR", os.path.join(self._tmp.name, "home", ".exif_renamer")), \
+                    mock.patch.object(exif_renamer, "__file__", os.path.join(self.logs, "exif_renamer.py")), \
                     mock.patch.object(exif_renamer.os, "getcwd", return_value=self.logs), \
                     mock.patch.object(exif_renamer.datetime, "datetime", clock), \
                     mock.patch.object(exif_renamer.logging, "FileHandler", handler), \
@@ -728,6 +770,16 @@ class TestReorganize(unittest.TestCase):
 
         self.assertIn("nothing to organize", self._run("--reorganize", "--apply"))
         self.assertEqual(self._files(), after)
+
+    def test_logs_of_every_folder_are_read(self):
+        other = os.path.join(self._tmp.name, "other")
+        os.makedirs(other)
+        for folder, name in ((self.logs, "a.jpg"), (other, "b.jpg")):
+            with open(os.path.join(folder, "organize_20240101000000.log"), "w", encoding="utf-8") as log:
+                log.write(f"2024-01-01 00:00:00 [INFO]     {name} => 2023-06/{name}\n")
+        missing, file = (os.path.join(self._tmp.name, name) for name in ("missing", "file"))
+        open(file, "w").close()
+        self.assertEqual(organize.logged_files((missing, file, self.logs, other)), {"2023-06": {"a.jpg", "b.jpg"}})
 
     def test_only_logged_files_are_touched(self):
         self._daily_life()
@@ -1118,6 +1170,30 @@ class TestFailures(unittest.TestCase):
             with self.subTest(read=failing), mock.patch.object(organize, "TrackedFile", File):
                 with self.assertRaisesRegex(OSError, "x.cr2"):
                     organize.read_photo_info(path)
+
+    def test_failed_seek_to_the_end_of_a_photo_is_reported(self):
+        # Pillow asks for the size of a TIFF or CR2 this way.
+        path = os.path.join(self.root, "x.cr2")
+        make_photo(path, fmt="TIFF")
+
+        class Failing(io.FileIO):
+            def seek(self, pos, whence=0):
+                if whence == os.SEEK_END:
+                    raise OSError(22, "unexpected network error")
+                return super().seek(pos, whence)
+
+        class File(organize.TrackedFile, Failing):
+            pass
+
+        with mock.patch.object(organize, "TrackedFile", File), self.assertRaisesRegex(OSError, "x.cr2"):
+            organize.read_photo_info(path)
+
+    def test_seek_to_before_the_start_is_not_a_system_error(self):
+        # Wrong offsets in a damaged file ask for this.
+        with organize.TrackedFile(os.path.join(self.dirs[0], "x.jpg")) as file:
+            with self.assertRaises(OSError):
+                file.seek(-10**6, os.SEEK_END)
+            self.assertIsNone(file.error)
 
     def test_heic_is_read_in_parts_and_every_failed_read_is_reported(self):
         pillow_heif.register_heif_opener()

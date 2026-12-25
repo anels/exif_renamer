@@ -49,7 +49,7 @@ def _dms_to_deg(dms):
 
 
 class TrackedFile(io.FileIO):
-    """Remembers a failed read: Pillow turns some into missing metadata.
+    """Remembers a failed read or seek: Pillow turns some into missing metadata.
 
     Without that photo its companions could land in the wrong folder.
     """
@@ -69,6 +69,14 @@ class TrackedFile(io.FileIO):
             self.error = e
             raise
 
+    def seek(self, pos, whence=os.SEEK_SET):
+        try:
+            return super().seek(pos, whence)
+        except OSError as e:
+            if pos >= 0:  # else a damaged file can ask for a place before its start
+                self.error = e
+            raise
+
 
 def _open_photo(buffered, file_path):
     # Image.open() would read all of a HEIC. pillow-heif reads parts of it when it has the path,
@@ -81,13 +89,13 @@ def _open_photo(buffered, file_path):
     return Image.open(buffered)
 
 
-def read_photo_info(file_path):
-    """Return (capture_datetime, (lat, lon) or None); (None, None) when absent.
+def read_exif(file_path, extract):
+    """Return (capture_datetime, extract(exif)); (None, None) for a damaged photo.
 
-    Raise OSError if the system cannot read the file; a damaged photo is not an error.
+    Raise OSError if the system cannot read the file.
     """
     dt = None
-    coords = None
+    extracted = None
     file = None
     try:
         file = TrackedFile(file_path)
@@ -100,30 +108,52 @@ def read_photo_info(file_path):
             # local import: exif_renamer imports organize at module level
             from exif_renamer import parse_exif_datetime
 
-            # Try each source: a broken DateTimeOriginal must not mask DateTime.
+            # Prefer DateTimeOriginal (the capture time); DateTime (0x0132) is
+            # the file change time and moves whenever the image is re-saved.
+            # Try each source: a present but broken tag must not mask a good one.
             for raw in (exif_ifd.get(0x9003), exif.get(0x0132)):
                 dt = parse_exif_datetime(raw)
                 if dt:
                     break
-            try:
-                gps_ifd = exif.get_ifd(0x8825)  # GPSInfo
-                lat_dms, lat_ref = gps_ifd.get(2), gps_ifd.get(1)
-                lon_dms, lon_ref = gps_ifd.get(4), gps_ifd.get(3)
-                # All-zero DMS is the "no fix" placeholder, not a position.
-                if lat_dms and lon_dms and lat_ref and lon_ref and any(lat_dms) and any(lon_dms):
-                    lat = _dms_to_deg(lat_dms) * (1 if str(lat_ref).upper().startswith("N") else -1)
-                    lon = _dms_to_deg(lon_dms) * (1 if str(lon_ref).upper().startswith("E") else -1)
-                    if abs(lat) <= 90 and abs(lon) <= 180:
-                        coords = (lat, lon)
-            except Exception:
-                coords = None
+            extracted = extract(exif)
     except Exception as e:
         logging.warning(f"    Error reading EXIF from {file_path}: {e}")
         if file is None:
             raise
     if file.error:
         raise OSError(file.error.errno, file.error.strerror, file_path) from file.error
-    return dt, coords
+    return dt, extracted
+
+
+def _gps_position(exif):
+    """Return (lat, lon), or None when absent or unusable."""
+    try:
+        gps_ifd = exif.get_ifd(0x8825)  # GPSInfo
+        lat_dms, lat_ref = gps_ifd.get(2), gps_ifd.get(1)
+        lon_dms, lon_ref = gps_ifd.get(4), gps_ifd.get(3)
+        # All-zero DMS is the "no fix" placeholder, not a position.
+        if lat_dms and lon_dms and lat_ref and lon_ref and any(lat_dms) and any(lon_dms):
+            lat = _dms_to_deg(lat_dms) * (1 if str(lat_ref).upper().startswith("N") else -1)
+            lon = _dms_to_deg(lon_dms) * (1 if str(lon_ref).upper().startswith("E") else -1)
+            if abs(lat) <= 90 and abs(lon) <= 180:
+                return lat, lon
+    except Exception:
+        pass
+    return None
+
+
+def read_photo_info(file_path):
+    """Return (capture_datetime, (lat, lon) or None); see read_exif for errors."""
+    return read_exif(file_path, _gps_position)
+
+
+def _video_info(file_path):
+    from exif_renamer import get_video_info  # local: exif_renamer imports organize
+
+    try:
+        return get_video_info(file_path)
+    except OSError as e:
+        raise OSError(e.errno, f"cannot run ffprobe: {e.strerror}", file_path) from e
 
 
 def read_video_info(file_path):
@@ -131,21 +161,19 @@ def read_video_info(file_path):
 
     Raise OSError if the system cannot read the file or run ffprobe.
     """
-    from exif_renamer import get_video_info  # local: exif_renamer imports organize
-
     dt = coords = None
     try:
         try:
-            dt, coords = get_video_info(file_path)
-        except OSError as e:
-            raise OSError(e.errno, f"cannot run ffprobe: {e.strerror}", file_path) from e
+            dt, coords = _video_info(file_path)
+        except OSError:
+            raise
         except Exception:
             # ffprobe does not say why it failed. If all of the file can be read, it
             # is damaged, or the failure was a short one.
             with open(file_path, "rb") as f:
                 while f.read(1 << 20):
                     pass
-            dt, coords = get_video_info(file_path)
+            dt, coords = _video_info(file_path)
     except OSError:
         raise
     except Exception as e:
@@ -323,7 +351,11 @@ def logged_files(log_dirs):
     """
     logged = collections.defaultdict(set)
     for log_dir in {os.path.abspath(d) for d in log_dirs}:
-        for name in os.listdir(log_dir):
+        try:
+            names = os.listdir(log_dir)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        for name in names:
             if not (name.startswith("organize_") and name.endswith(".log")):
                 continue
             with open(os.path.join(log_dir, name), encoding="utf-8", errors="replace") as log:

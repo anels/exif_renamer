@@ -1,14 +1,16 @@
 import argparse
 import datetime
+import errno
+import json
 import logging
 import os
 import re
+import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-import ffmpeg
 import organize
-from PIL import Image
 from pillow_heif import register_heif_opener
 from tqdm import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
@@ -18,6 +20,9 @@ VIDEO_EXTENSIONS = frozenset({".mp4", ".mov"})
 ALL_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
 
 DATE_FORMAT = "%Y-%m-%d %H.%M.%S"
+PROBE_TIMEOUT = 120  # seconds: a sleeping network drive needs time to wake up
+# Outside the git checkout: "git clean" or a new clone must not lose the only record of the original names.
+LOG_DIR = os.path.join(os.path.expanduser("~"), ".exif_renamer")
 _EPOCH_FLOOR = datetime.datetime(1970, 1, 2, tzinfo=datetime.timezone.utc)
 # ISO 6709 in decimal degrees, optionally with altitude and CRS: "+36.1126-115.1767+610.000/".
 _ISO6709 = re.compile(r"([+-]\d{2}(?:\.\d+)?)([+-]\d{3}(?:\.\d+)?)(?:[+-]\d+(?:\.\d+)?)?(?:CRS[^/]*)?/?")
@@ -82,21 +87,45 @@ def _parse_location(text):
     return lat, lon
 
 
+def _ffprobe(*args):
+    # A file, not a pipe: some scoop shims leave the real ffprobe running when they are
+    # killed, and run() would then wait until that closes the pipe.
+    with tempfile.TemporaryFile() as output:
+        try:
+            subprocess.run(
+                ["ffprobe", *args], stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
+                timeout=PROBE_TIMEOUT, check=True,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise TimeoutError(errno.ETIMEDOUT, f"no answer in {PROBE_TIMEOUT} seconds") from e
+        output.seek(0)
+        return output.read()
+
+
+def _probe(file_path):
+    """Return what ffprobe says about a file; raise OSError if it cannot run or does not answer."""
+    try:
+        return json.loads(_ffprobe("-v", "error", "-show_format", "-show_streams", "-of", "json", file_path))
+    except ValueError as e:
+        # ffprobe exits with 0 even when it cannot write its output.
+        raise OSError(errno.EIO, "its output is incomplete; is the disk with the temporary folder full?") from e
+    except subprocess.CalledProcessError:
+        # Blame the file only if ffprobe works: a scoop shim whose program is gone starts, then fails.
+        try:
+            _ffprobe("-version")
+        except subprocess.CalledProcessError as e:
+            raise OSError(errno.EIO, "it fails for every file; reinstall ffmpeg") from e
+        raise
+
+
 def get_video_info(file_path):
     """Return (creation_datetime or None, (lat, lon) or None) from a single probe; raise if ffprobe fails."""
-    probe = ffmpeg.probe(file_path)
+    probe = _probe(file_path)
     tag_sources = [stream.get("tags") or {} for stream in probe.get("streams", [])]
     # Some containers put creation_time only on the format.
     tag_sources.append((probe.get("format") or {}).get("tags") or {})
     locations = (_parse_location(tags.get(key, "")) for key in _LOCATION_TAGS for tags in tag_sources)
     return _first_creation_time(tag_sources, file_path), next(filter(None, locations), None)
-
-
-def get_video_creation_time(file_path):
-    try:
-        return get_video_info(file_path)[0]
-    except Exception:
-        return None
 
 
 def _first_creation_time(tag_sources, file_path):
@@ -115,37 +144,20 @@ def _first_creation_time(tag_sources, file_path):
     return None
 
 
-def get_image_exif_datetime(file_path, verbose):
-    try:
-        with Image.open(file_path) as img:
-            exif = img.getexif()
-            try:
-                exif_ifd = exif.get_ifd(0x8769)  # Exif IFD
-            except Exception:
-                exif_ifd = {}
-            # Prefer DateTimeOriginal (the capture time); DateTime (0x0132) is
-            # the file change time and moves whenever the image is re-saved.
-            # Try each source: a present but broken tag must not mask a good one.
-            dt_obj = None
-            for raw in (exif_ifd.get(0x9003), exif.get(0x0132)):
-                dt_obj = parse_exif_datetime(raw)
-                if dt_obj:
-                    break
-            if dt_obj:
-                new_name = dt_obj.strftime(DATE_FORMAT)
-            else:
-                if verbose:
-                    logging.warning(f"    Cannot find capture time in EXIF for {file_path}")
-                new_name = None
+def _camera(exif):
+    make = _text(exif.get(0x010F)).strip()    # Make
+    model = _text(exif.get(0x0110)).strip()   # Model
+    return f" {make.replace(' ', '_')}_{model.replace(' ', '_')}" if make and model else ""
 
-            make = _text(exif.get(0x010F)).strip()    # Make
-            model = _text(exif.get(0x0110)).strip()   # Model
-            if new_name and make and model:
-                new_name += f" {make.replace(' ', '_')}_{model.replace(' ', '_')}"
-            return new_name
-    except Exception as e:
-        logging.warning(f"    Error reading EXIF from {file_path}: {e}")
+
+def get_image_exif_datetime(file_path, verbose):
+    """Return the new name without extension; None without a capture time. Raise OSError if unreadable."""
+    dt_obj, camera = organize.read_exif(file_path, _camera)
+    if dt_obj is None:
+        if verbose:
+            logging.warning(f"    Cannot find capture time in EXIF for {file_path}")
         return None
+    return dt_obj.strftime(DATE_FORMAT) + (camera or "")
 
 
 def _local_datetime(timestamp):
@@ -191,7 +203,8 @@ def scan_dir(directory, verbose):
         f
         for f in os.listdir(directory)
         if not f.startswith(".")
-        and os.path.isfile(os.path.join(directory, f))
+        # Not isfile(): if the system cannot tell, reading must fail, not skip it.
+        and not os.path.isdir(os.path.join(directory, f))
         and os.path.splitext(f)[1].lower() in ALL_EXTENSIONS
     ]
     if not file_list:
@@ -207,12 +220,15 @@ def scan_dir(directory, verbose):
     next_suffix = {}
 
     def _extract_metadata(file):
-        """Extract new name from metadata; runs in thread pool."""
+        """Extract new name from metadata; runs in thread pool.
+
+        A file that cannot be read raises and stays in place: its file time is not its capture time.
+        """
         _, extension = os.path.splitext(file)
         source_path = os.path.join(directory, file)
         new_name = None
         if extension.lower() in VIDEO_EXTENSIONS:
-            creation_time = get_video_creation_time(source_path)
+            creation_time = organize.read_video_info(source_path)[0]
             if creation_time:
                 new_name = creation_time.strftime(DATE_FORMAT)
         elif extension.lower() in IMAGE_EXTENSIONS:
@@ -356,12 +372,13 @@ def main():
         pass
     handlers = [logging.StreamHandler(sys.stdout)]
     log_file_path = None
-    # The script directory first (documented), then cwd: a read-only install
-    # must not crash the tool before it does any work.
-    log_dirs = (os.path.dirname(__file__) or ".", os.getcwd())
+    # Use the first writable folder. Older versions logged to the script
+    # directory or cwd, so --reorganize reads all three.
+    log_dirs = (LOG_DIR, os.path.dirname(__file__) or ".", os.getcwd())
     for log_dir in log_dirs:
         candidate = os.path.join(log_dir, log_file_name)
         try:
+            os.makedirs(log_dir, exist_ok=True)
             handler = logging.FileHandler(candidate, encoding="utf-8")
         except OSError:
             continue
